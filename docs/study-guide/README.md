@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](vllm-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](vllm-study-guide-zh-CN.epub)
+
 # vLLM 深度解析指南：从 V1 引擎架构到 GPU 内核与分布式推理
 
 本系列面向通用软件工程师与系统开发者，基于本机克隆的 vLLM 源码仓库（提交 `d4167fa`），用**原理博客 + 核心源码导读 + 术语表**的形式，系统拆解大语言模型（LLM）推理引擎 vLLM V1 的核心设计与工程实现。
