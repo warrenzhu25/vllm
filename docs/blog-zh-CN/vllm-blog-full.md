@@ -20,7 +20,7 @@
 
 ## vLLM V1 原理与架构设计：从零吃透大模型推理引擎的底层机制与生产实战
 
-> 一本面向软件工程师的独立完整技术专著。不需要懂 CUDA 编程，不需要背诵深度学习论文公式，也无需翻阅几万行源码——只靠通读本书，就能从 GPU 硬件物理定律出发，彻底掌握 vLLM V1 的显存分页、统一调度、零开销多进程引擎、前缀缓存、投机解码、分布式集群与生产调优排障。
+> 一本面向软件工程师的独立完整技术专著。不需要懂 CUDA（NVIDIA GPU 的并行计算编程平台）编程，不需要背诵深度学习论文公式，也无需翻阅几万行源码——只靠通读本书，就能从 GPU 硬件物理定律出发，彻底掌握 vLLM V1 的显存分页、统一调度、零开销多进程引擎、前缀缓存、投机解码、分布式集群与生产调优排障。
 
 ---
 
@@ -28,12 +28,12 @@
 
 如果你曾经把一个开源大模型（如 Llama-3、Qwen 或 DeepSeek）部署到 GPU 服务器上，大概率撞见过这些反直觉的线上现象：
 
-- 明明模型权重只占了 16 GB 显存，80 GB 的 H100/A100 显卡却连几十个并发都扛不住，动不动就显存溢出（OOM）。
-- 明明 GPU 算力高达上千 TFLOPS，看监控却发现生成文字时算力利用率不到 20%，像一台开着超跑引擎却在早高峰堵死的车。
+- 明明模型权重只占了 16 GB 显存，80 GB 的 H100/A100 显卡却连几十个并发都扛不住，动不动就显存溢出（OOM，Out Of Memory）。
+- 明明 GPU 算力高达上千 TFLOPS（每秒万亿次浮点运算，衡量 GPU 峰值计算能力的单位），看监控却发现生成文字时算力利用率不到 20%，像一台开着超跑引擎却在早高峰堵死的车。
 - 同样问一句“你好”，平时 20 毫秒吐一个字丝滑如水，突然某次屏幕卡死两秒——仅仅因为隔壁刚插进来一篇万字长文。
 - 明明开了前缀缓存、上了 4 卡并行，命中率却只有 0%，吞吐反而比单卡更低。
 
-本书不拿“请自行去翻源码”敷衍读者，而是把操作系统虚拟内存、CPU 时间片与分支预测、GPU Roofline 模型等所有工程师都听得懂的第一性原理，和 vLLM V1 真实的内部架构（`AsyncLLM`、`EngineCoreProc`、ZMQ + `msgspec`、`Scheduler` / `AsyncScheduler`、`KVCacheManager`、`BlockPool`、持久化 `InputBuffers`、Piecewise CUDA Graph、`KVConnectorBase_V1`）直接讲透，并配齐生产容量计算公式、CLI 参数矩阵与排障剧本。
+本书不拿“请自行去翻源码”敷衍读者，而是把操作系统虚拟内存、CPU 时间片与分支预测、GPU Roofline 模型（屋顶线模型，用来判断程序受算力还是显存带宽限制的分析工具，详见第 00 篇）等所有工程师都听得懂的第一性原理，和 vLLM V1 真实的内部架构（`AsyncLLM`、`EngineCoreProc`、ZMQ 跨进程消息队列 + `msgspec` 高性能二进制序列化、`Scheduler` / `AsyncScheduler` 调度器、`KVCacheManager`、`BlockPool`、持久化 `InputBuffers`、Piecewise CUDA Graph 分段计算图、`KVConnectorBase_V1`）直接讲透，并配齐生产容量计算公式、CLI（Command-Line Interface，命令行）参数矩阵与排障剧本。
 
 ---
 
@@ -50,11 +50,17 @@
 | 第 06 篇 | [06-production-tuning-pitfalls-and-faq.md](06-production-tuning-pitfalls-and-faq.md) | 生产调优、排障与 Top 10 FAQ | Llama-3-70B 与 DeepSeek-V3 显存/并发/延迟手算、vLLM V1 核心 CLI 参数矩阵、Prometheus 指标与 5 大故障剧本、Top 10 深度工程与面试 FAQ |
 | 附录 | [glossary.md](glossary.md) | 术语表与速查手册 | 涵盖性能指标、注意力架构、GPU 硬件、分页缓存、调度投机、V1 引擎组件与分布式并行的中英双语速查词典 |
 
+> **路线图首次出现缩写速览**（各章正文均会从零展开原理）：
+> - **模型与缓存**：Transformer（当前主流大语言模型的基础架构，详见第 00 篇）；KV Cache（Key-Value 缓存，保存历史词元的注意力中间状态以避免重复计算）；MHA / GQA / MLA（多头 / 分组查询 / 多头潜在注意力，三种逐代压缩 KV 显存占用的注意力结构，详见第 00 篇）；SWA（Sliding Window Attention，滑动窗口注意力）与 Mamba（状态空间模型，详见第 01 篇）；FLOPs/Byte（每搬运 1 字节显存所能做的浮点运算次数，即算术强度）。
+> - **调度与引擎**：Prefill / Decode（预填充阶段：一次性读入提示词 / 解码阶段：逐字生成回复，详见第 00、02 篇）；OS（操作系统）；Swap-to-CPU（把显存数据换出到主机内存，详见第 02 篇）；Python GIL（全局解释器锁，同一时刻只允许一个线程执行 Python 字节码）与 Kernel Launch（CPU 向 GPU 派发计算核函数的启动动作，详见第 03 篇）；GC（Garbage Collection，垃圾回收）。
+> - **加速与缓存**：APC（Automatic Prefix Caching，自动前缀缓存，复用公共提示词的 KV 块，详见第 04 篇）；RadixAttention（基数树前缀缓存）；EAGLE / MTP / Triton N-gram（三种投机解码草稿生成方法，分别基于轻量预测头、多 Token 预测和 GPU 端短语匹配，详见第 04 篇）。
+> - **分布式与生态**：TP / PP / DP / EP（张量 / 流水线 / 数据 / 专家并行，详见第 05 篇）；AllReduce（多卡间汇总并同步计算结果的集合通信操作）；PD 分离（将 Prefill 与 Decode 拆到不同机器池执行）；RDMA（Remote Direct Memory Access，绕过 CPU 的网卡直连高速显存传输）；SGLang / TRT-LLM（另外两种主流大模型推理引擎）；Prometheus（主流监控指标采集系统）；FAQ（Frequently Asked Questions，常见问题解答）。
+
 ---
 
 ## 全链路架构全景图
 
-贯穿全书的核心主线，就是一条用户请求在 vLLM V1 内部从 HTTP 接入到流式吐出每一个 Token 的完整旅程：
+贯穿全书的核心主线，就是一条用户请求在 vLLM V1 内部从 HTTP 接入到流式吐出每一个 Token（词元，大模型处理文本的最小切分单位，中文通常 1~2 个字对应 1 个 Token）的完整旅程：
 
 ```text
   用户 HTTP 请求 (Prompt 文本 / 多模态输入)
@@ -73,12 +79,14 @@
   前端 OutputProcessor 反分词 + stop 检测 ──► 流式 SSE 返回
 ```
 
+> **图注（首次出现术语速览）**：`Prompt`（提示词，用户输入给模型的原始文本）；`Token ID`（分词器将每个 Token 映射成的整数编号）；`Token Budget`（单步调度允许处理的 Token 总额度）；`Diff`（增量差异，只同步相对上一步变化的部分）；`GPU Worker`（实际持有显卡并执行模型前向计算的工作进程）；`Piecewise CG`（Piecewise CUDA Graph，分段计算图）；`MoE`（Mixture of Experts，混合专家架构，每个 Token 只激活部分专家子网络）；`SSE`（Server-Sent Events，服务端单向流式推送协议，实现逐字打字机效果）。
+
 ---
 
 ## 按角色推荐阅读路径
 
 - **准备上线或正在排障的后端 / 平台工程师**：建议先读 **第 00 篇** 建立显存与带宽直觉，再直奔 **第 06 篇** 套用估算公式、参数模板和排障剧本，遇到不懂的机制再回翻第 01~05 篇对应章节。
-- **系统架构师 / 准备大模型 Infra 面试**：建议按 **00 → 01 → 02 → 03 → 04 → 05 → 06** 顺序精读，重点吃透第 00 篇 Roofline 推导、第 03 篇异步占位符与 Piecewise CUDA Graph、第 05 篇 DP+EP 与 PD 分离权衡，以及第 06 篇 Top 10 FAQ。
+- **系统架构师 / 准备大模型 Infra（Infrastructure，底层基础设施）面试**：建议按 **00 → 01 → 02 → 03 → 04 → 05 → 06** 顺序精读，重点吃透第 00 篇 Roofline 推导、第 03 篇异步占位符与 Piecewise CUDA Graph、第 05 篇 DP+EP 与 PD 分离权衡，以及第 06 篇 Top 10 FAQ。
 - **希望进一步对照真实源码研读**：通读本书后，可无缝衔接配套源码导读系列 [../study-guide/README.md](../study-guide/README.md)。
 
 
@@ -88,11 +96,11 @@
 
 ## 00 为什么需要 vLLM：大模型推理的硬件物理定律、显存墙与推理引擎格局
 
-很多软件工程师第一次把开源大模型跑起来时，用的是 Hugging Face 的 `transformers` 库：短短十行 Python 代码，模型就加载进显卡开始吐字了。但只要你把它挂到线上 API，同时涌进来二三十个并发用户，灾难就会在几秒内发生——首字响应从 0.5 秒暴涨到十几秒，显存瞬间爆掉（OOM），而你用 NVIDIA DCGM 看 `TENSOR_ACTIVE` 或按模型算力利用率（MFU）一算，GPU 真实的算力利用率常常连 25% 都不到（讽刺的是，`nvidia-smi` 里的 `GPU-Util` 反而可能显示接近 100%，因为它只统计“有没有 Kernel 在跑”，不管核心是不是全在等显存搬数据）。
+很多软件工程师第一次把开源大模型跑起来时，用的是 Hugging Face 的 `transformers` 库：短短十行 Python 代码，模型就加载进显卡开始吐字了。但只要你把它挂到线上 API，同时涌进来二三十个并发用户，灾难就会在几秒内发生——首字响应从 0.5 秒暴涨到十几秒，显存瞬间爆掉（OOM），而你用 NVIDIA DCGM（Data Center GPU Manager，数据中心 GPU 监控管理工具）看 `TENSOR_ACTIVE`（GPU 矩阵核心真正处于忙碌计算状态的时间占比）或按模型算力利用率（MFU，Model FLOPs Utilization，实际有效浮点算力占 GPU 理论峰值算力的百分比）一算，GPU 真实的算力利用率常常连 25% 都不到（讽刺的是，`nvidia-smi` 这个 NVIDIA 显卡自带的命令行状态工具里的 `GPU-Util` 反而可能显示接近 100%，因为它只统计“有没有 Kernel——即提交到 GPU 上执行的并行计算核函数——在跑”，不管核心是不是全在等显存搬数据）。
 
-为什么跑一个大语言模型（LLM）推理服务，会比跑传统 Web 服务、微服务甚至常规深度学习模型（如 ResNet 图像分类或推荐排序模型）难上一个数量级？
+为什么跑一个大语言模型（LLM，Large Language Model）推理服务，会比跑传统 Web 服务、微服务甚至常规深度学习模型（如 ResNet 图像分类或推荐排序模型）难上一个数量级？
 
-要真正看懂 vLLM 乃至整个现代 LLM 推理引擎的设计哲学，我们不能直接跳进代码，而必须先回到**第一性原理**——看清 Transformer 自回归生成的计算本质、KV Cache 的精确显存账本，以及现代 GPU 的硬件物理定律（Roofline 模型）。把这三笔账算明白之后，后面几章里出现的每一项精妙技术（PagedAttention、Chunked Prefill、多进程持久化 Batch、前缀缓存、投机解码、PD 分离），都会变成顺理成章的必然推导。
+要真正看懂 vLLM 乃至整个现代 LLM 推理引擎的设计哲学，我们不能直接跳进代码，而必须先回到**第一性原理**——看清 Transformer 自回归生成的计算本质、KV Cache 的精确显存账本，以及现代 GPU 的硬件物理定律（Roofline 模型）。把这三笔账算明白之后，后面几章里出现的每一项精妙技术（PagedAttention、Chunked Prefill、多进程持久化 Batch 即批次管理、前缀缓存、投机解码、PD 分离），都会变成顺理成章的必然推导。
 
 ---
 
@@ -102,7 +110,7 @@
 
 ### 1. Transformer 的单步前向流水线
 
-现代主流大语言模型（Llama 3、Qwen 3、DeepSeek-V3 等）绝大多数采用 **Decoder-only Transformer** 架构。当你输入一段文本时，文本首先被分词器（Tokenizer）切分成一串整数编号，称为 **Token ID**（在中文里，一个 Token 大致对应 0.6 到 1.5 个汉字；在英文里大致对应 0.75 个单词）。
+现代主流大语言模型（Llama 3、Qwen 3、DeepSeek-V3 等）绝大多数采用 **Decoder-only Transformer**（仅解码器结构的 Transformer，只根据前文单向预测下一个词，是当前主流大语言模型的标准骨架）架构。当你输入一段文本时，文本首先被分词器（Tokenizer）切分成一串整数编号，称为 **Token ID**（在中文里，一个 Token 大致对应 0.6 到 1.5 个汉字；在英文里大致对应 0.75 个单词）。
 
 接着，这些 Token 进入由几十层（例如 Llama-3-70B 有 80 层）结构完全相同的 **Transformer Block** 串联而成的神经网络：
 
@@ -129,6 +137,8 @@
        [Softmax + Sampling 采样：挑出下一个 Token ID]
 ```
 
+> **图注（首次出现术语速览）**：`Embedding`（词嵌入层，把离散的 Token ID 查表转为连续高维浮点向量）；`RMSNorm`（均方根层归一化，缩放向量幅值防止深层网络数值爆炸或消失）；`RoPE`（Rotary Position Embedding，旋转位置编码，通过旋转向量角度为每个 Token 注入位置顺序信息）；`残差相加`（把本层输入直接加回输出，防止深层信息衰减）；`FFN / SwiGLU`（Feed-Forward Network 前馈神经网络及其门控激活变体 SwiGLU，负责对单个 Token 特征做非线性变换）；`LM Head`（语言模型输出头，把最终向量投影回词表大小的候选打分）；`Softmax + Sampling`（Softmax 把打分归一化为概率分布，Sampling 按概率抽样选出下一个 Token）。
+
 这张图里藏着一个对推理引擎至关重要的结构特征：
 - **第 2、5、7 步的线性层和 FFN/MoE**：每个 Token 的计算彼此独立，本质上是把输入向量乘以庞大的模型权重矩阵（`W_q, W_k, W_v, W_o, W_gate, W_up, W_down`）。它们占据了整个模型绝大部分的参数量（在 8B 模型中约占 87%，其余为词嵌入与 LM Head；在 70B 模型中高达约 97%）。
 - **第 4 步的 Self-Attention（自注意力）**：这是唯一需要**跨 Token 交互**的算子。为了让模型理解上下文，当前 Token 的查询向量 **Q（Query）** 必须和此前所有历史 Token 的键向量 **K（Key）** 计算相似度打分，再按权重对所有历史值向量 **V（Value）** 加权求和。
@@ -141,12 +151,12 @@
 
 1. **Prefill（预填充阶段）**：
    - **做了什么**：把用户输入的整段 Prompt（假设有 2,048 个 Token）**一次性并行**送进上面那 80 层 Transformer，一口气算出这 2,048 个 Token 的全部中间特征，把它们的 K、V 向量写入显存，并在最后一个位置采样吐出**第 1 个生成字**。
-   - **计算形态**：2,048 个向量同时乘以权重矩阵，这是标准的**大矩阵乘大矩阵（GEMM）**。GPU 里成千上万个 Tensor Core 被彻底喂饱，属于典型的**算力密集型（Compute-Bound）**。
+   - **计算形态**：2,048 个向量同时乘以权重矩阵，这是标准的**大矩阵乘大矩阵（GEMM，General Matrix Multiply，通用矩阵乘法）**。GPU 里成千上万个 Tensor Core（NVIDIA GPU 中专门用于高速矩阵乘加运算的专用硬件单元）被彻底喂饱，属于典型的**算力密集型（Compute-Bound）**。
    - **决定体验**：直接决定了用户发完消息后要干等多久才能看见第一个字蹦出来，即 **TTFT（Time To First Token，首字延迟）**。
 
 2. **Decode（解码阶段）**：
    - **做了什么**：Prefill 吐出第 1 个生成字后，从下一步起进入循环：每次只把刚生成的第 `k` 个 Token 喂回模型，拿着这 1 个 Token 的 Q 向量去显存里读取前面所有历史 Token 的 K 和 V 向量算注意力，走完 80 层后产出第 `k + 1` 个字……如此循环 500 次才写完一篇 500 字的回复。
-   - **计算形态**：1 个向量乘以巨大的权重矩阵，退化成了**矩阵乘向量（GEMV）**。计算量微乎其微，但 GPU 每吐 1 个字，都必须把动辄几十 GB 到上百 GB 的模型权重以及不断膨胀的历史 KV 向量，从显存（HBM）完整搬运到计算核心里读一遍！此时 GPU 算力 95% 以上处于空转，属于极端的**显存带宽密集型（Memory-Bandwidth-Bound）**。
+   - **计算形态**：1 个向量乘以巨大的权重矩阵，退化成了**矩阵乘向量（GEMV，General Matrix-Vector Multiply）**。计算量微乎其微，但 GPU 每吐 1 个字，都必须把动辄几十 GB 到上百 GB 的模型权重以及不断膨胀的历史 KV 向量，从显存（HBM，High Bandwidth Memory，高带宽显存，GPU 上存放模型权重与缓存的高速主显存）完整搬运到计算核心里读一遍！此时 GPU 算力 95% 以上处于空转，属于极端的**显存带宽密集型（Memory-Bandwidth-Bound）**。
    - **决定体验**：直接决定了后续文字滚动的速度是否丝滑，即 **TPOT（Time Per Output Token，每输出字平均耗时）** 与 **ITL（Inter-Token Latency，字间延迟）**。
 
 打个最直观的比方：**Prefill** 像是食堂大厨一口气炒一大锅两千人份的大锅菜，灶台火力拉满，瓶颈在炒菜火力（算力）；**Decode** 则是每来一个客人只炒一粒米，但每炒一粒米之前，厨师都必须把仓库里几十吨的调料完整搬出来摸一遍再搬回去，瓶颈完全在搬运通道宽度（显存带宽）。
@@ -175,7 +185,7 @@
       × D_head（单头维度）× B（数据类型字节数）
 ```
 
-其中，BF16/FP16 数据类型 `B = 2` 字节，FP8 数据类型 `B = 1` 字节。
+其中，BF16（Brain Float 16，16 位脑浮点）和 FP16（16 位半精度浮点）数据类型 `B = 2` 字节，FP8（8 位浮点）数据类型 `B = 1` 字节。
 
 ### 1. 注意力架构演进：MHA → GQA → MLA
 
@@ -201,7 +211,7 @@
 | **Llama-3-70B** | GQA (8) | 80 层 / 8 头 / 128 维 | 320 KB | 2.50 GB | **160.0 GB** |
 | **DeepSeek-V3 (671B)** | **MLA** | 61 层 / (512 + 64) 潜维 | **68.6 KB** | **0.54 GB** | **34.3 GB** |
 
-> **多卡张量并行（TP）下的显存分摊提示**：对 MHA/GQA 模型开张量并行时，KV 头按 `H_kv / TP` 均分到各卡（当 `TP > H_kv` 时，如对 GQA-8 开 TP=16，KV 头被迫跨卡复制）；而 **MLA 的潜向量为所有头共享，开纯 TP 时会在每张卡上完整复制一份**（即上表 DeepSeek-V3 的 34.3 GB 在纯 TP 下是**每张卡**各占一份，而非集群均分！第 05、06 篇将展开如何用 DP Attention + EP 或 DCP 解决此问题）。
+> **多卡张量并行（TP）下的显存分摊提示**：对 MHA/GQA 模型开张量并行时，KV 头按 `H_kv / TP` 均分到各卡（当 `TP > H_kv` 时，如对 GQA-8 开 TP=16，KV 头被迫跨卡复制）；而 **MLA 的潜向量为所有头共享，开纯 TP 时会在每张卡上完整复制一份**（即上表 DeepSeek-V3 的 34.3 GB 在纯 TP 下是**每张卡**各占一份，而非集群均分！第 05、06 篇将展开如何用 DP Attention + EP 或 DCP 即解码上下文并行解决此问题）。
 
 看懂这张表，你就明白为什么显存被称为“显存墙”了：
 - 一张昂贵的 **NVIDIA H100 80 GB** 显卡，哪怕只跑一个小巧的 **Llama-3-8B**（BF16 模型权重仅占 16 GB），扣除框架与激活开销后剩下约 56 GB 给 KV Cache。如果并发上到 64 条 8K 对话，KV Cache 瞬间就要吃掉 **64 GB**——直接 OOM！
@@ -215,10 +225,10 @@
 
 ### 1. 拆开看一张 NVIDIA H100 SXM 显卡
 
-以目前数据中心最主流的 **NVIDIA H100 SXM (80 GB)** 为例，你只需要记住三个硬件数字：
-- **Tensor Core 算力（BF16 稠密）**：约 **989 TFLOPS**（每秒可执行约 989 万亿次浮点运算，1 次融合乘加 FMA 计为 2 次 FLOPs；若使用 FP8 精度，稠密算力可翻倍至约 **1,979 TFLOPS**）。
+以目前数据中心最主流的 **NVIDIA H100 SXM (80 GB)**（SXM 为 NVIDIA 面向数据中心服务器的高功耗、支持高速卡间直连的模组形态）为例，你只需要记住三个硬件数字：
+- **Tensor Core 算力（BF16 稠密）**：约 **989 TFLOPS**（每秒可执行约 989 万亿次浮点运算，1 次融合乘加 FMA 计为 2 次 FLOPs，即浮点运算次数；若使用 FP8 精度，稠密算力可翻倍至约 **1,979 TFLOPS**）。
 - **HBM3 显存带宽**：约 **3.35 TB/s**（每秒最多从主显存搬运 3.35 万亿字节数据到计算核心）。
-- **片上缓存层次**：每个流多处理器（SM）内的共享内存 / L1 缓存合计约 **33 MB**（256 KB × 132 SM），另有 **50 MB 的片上 L2 缓存**，带宽远超 HBM 但容量极小。
+- **片上缓存层次（高速片上 SRAM，静态随机存取存储器）**：每个流多处理器（SM，Streaming Multiprocessor，GPU 内部的基本并行计算核心组）内的共享内存 / L1 缓存合计约 **33 MB**（256 KB × 132 SM），另有 **50 MB 的片上 L2 缓存**，带宽远超 HBM 但容量极小。
 
 把算力除以带宽，我们就能算出这张显卡的物理拐点——**Roofline 算术强度拐点（Ridge Point）**：
 
@@ -250,7 +260,7 @@
 ### 2. 用精确算术强度证明：为什么必须拼命凑 Batch？
 
 我们来算一下一个 70B（BF16，权重约 140 GB）模型在 **Decode 阶段** 的算术强度：
-- 对于一次线性层矩阵乘法（输入维度 `[B, d]` 乘以权重 `[d, d]`），总浮点运算量约为 `2 × B × P`（`P` 为参数量，`B` 为当前并发的 Batch Size）。
+- 对于一次线性层矩阵乘法（输入维度 `[B, d]` 乘以权重 `[d, d]`），总浮点运算量约为 `2 × B × P`（`P` 为参数量，`B` 为当前并发的 Batch Size，即同时打包计算的请求批大小）。
 - 搬运一次 BF16 权重的数据量约为 `2 × P` 字节（每个参数 2 字节）。
 - 忽略相对较小的激活值和短上下文 KV 读取，Decode 阶段线性层的算术强度近似为：
 
@@ -268,7 +278,7 @@
 
 上面“线性层 `AI ≈ B`”的结论有两大关键边界，直接决定了长上下文和量化的性能表现：
 1. **长上下文下的 Decode Attention 瓶颈**：线性层的权重是全 Batch 共享的，但 **Attention 读取的 KV Cache 是每个请求各自私有的**！因此 Decode Attention 的算术强度**不会随 Batch Size 增大而提升**，而是恒定在约等于 **GQA 分组数**（Llama-3-70B 为 64/8 = **8 FLOPs/Byte**）。当上下文拉长到 8K、并发达 128 时，4×H100 上每卡要读的 KV 高达 `128 × 2.5 GB ÷ 4 = 80 GB`，远超每卡 35 GB 的模型权重！此时 **KV 读取彻底取代权重搬运主导 TPOT**，步长会显著拉长。
-2. **量化如何改写 Roofline**：将权重从 BF16 量化为 **FP8（1 字节）或 INT4（0.5 字节）**，搬运字节数减半或降至 1/4，线性层算术强度瞬间翻倍或翻四倍（`AI ≈ 2B` 或 `4B`），同时 H100 的 FP8 Tensor Core（~1,979 TFLOPS）把算力屋顶也拉高一倍；而 **FP8 KV Cache**（如 DeepSeek 常用的 `fp8_ds_mla`）则直接将长上下文的 KV 搬运字节砍半。
+2. **量化如何改写 Roofline**：将权重从 BF16 量化为 **FP8（1 字节）或 INT4（4 位整型量化，每参数仅占 0.5 字节）**，搬运字节数减半或降至 1/4，线性层算术强度瞬间翻倍或翻四倍（`AI ≈ 2B` 或 `4B`），同时 H100 的 FP8 Tensor Core（~1,979 TFLOPS）把算力屋顶也拉高一倍；而 **FP8 KV Cache**（如 DeepSeek 常用的 `fp8_ds_mla`）则直接将长上下文的 KV 搬运字节砍半。
 
 现在把前面两节拼在一起，大模型推理最核心的因果链条彻底闭环了：
 1. 为了压低单 Token 成本、提升总吞吐，Decode 阶段**必须拼命拉大并发 Batch Size**；
@@ -280,14 +290,14 @@
 
 ## 四、推理服务的核心指标与帕累托权衡
 
-传统 Web 后端主要看 QPS 和 P99 接口响应时间；而 LLM 推理是流式吐字的，生产环境必须同时盯住四个指标：
+传统 Web 后端主要看 QPS（每秒查询数）和 P99（第 99 百分位，即最慢 1% 请求的延迟门槛）接口响应时间；而 LLM 推理是流式吐字的，生产环境必须同时盯住四个指标：
 
 - **TTFT（Time To First Token，首字延迟）**：从请求发出的那一刻起，到客户端收到第 1 个输出 Token 的时间。由**队列排队时间 + Prefill 计算时间**组成。交互式对话通常要求 TTFT ≤ 500 ms ~ 2 s。
 - **TPOT（Time Per Output Token）与 ITL（Inter-Token Latency）**：
   - TPOT 是单条请求生成阶段平均每个输出 Token 的耗时（不含首字），例如 `TPOT = 30 ms` 等价于每秒吐出 `33.3 tokens/s`（人类快速阅读速度约 5~8 tokens/s，即约 250 词/分）。
   - ITL 是相邻两个真实吐出的 Token 之间的瞬时时间间隔。TPOT 平均值可能很好看（30 ms），但如果中间某一步因为插队进来了长 Prefill 导致卡顿了 1.5 秒，用户的真实体感就会极差——这就是为什么要严控 **P99 ITL**。
 - **Throughput（总吞吐量）**：集群每秒合计产出的总 Token 数（tokens/s），直接决定了你的 GPU 采购与租用账单。
-- **Goodput（有效吞吐）**：在**同时满足 TTFT 和 TPOT/ITL 两个 SLA 红线**的前提下，系统能够承载的最大吞吐量。只谈峰值吞吐不谈延迟 SLA，在生产中毫无意义。
+- **Goodput（有效吞吐）**：在**同时满足 TTFT 和 TPOT/ITL 两个 SLA（Service Level Agreement，服务等级协议）红线**的前提下，系统能够承载的最大吞吐量。只谈峰值吞吐不谈延迟 SLA，在生产中毫无意义。
 
 在推理引擎的世界里，**TTFT、ITL 和 Throughput 构成了一道无法凭空突破的帕累托前沿（Pareto Frontier）**：
 - 拼命增大并发 Batch Size 可以拉高吞吐，但单步执行时间会随 KV Cache 读取量增大而缓慢爬升，推高 TPOT/ITL；
@@ -303,7 +313,7 @@
 
 直接拿原生 PyTorch / Hugging Face `generate()` 或早期连续分配推理框架跑线上服务，会立刻撞上两堵死墙：
 1. **连续 KV Cache 导致的严重显存浪费与反复拷贝**：
-   - 在原生 HF Transformers 中，默认 `DynamicCache` 每吐 1 个字就通过 `torch.cat` 重新分配并拷贝整段历史 KV，引发高频内存重分配与碎片；且静态批处理为了对齐批次内不同长度的请求，还要填充大量无用 Padding（只有显式启用 `StaticCache` 才会按最大长度预分配）。
+   - 在原生 HF Transformers 中，默认 `DynamicCache` 每吐 1 个字就通过 `torch.cat` 重新分配并拷贝整段历史 KV，引发高频内存重分配与碎片；且静态批处理为了对齐批次内不同长度的请求，还要填充大量无用 Padding（填充占位符，为凑齐最大长度而补的无意义 Token；只有显式启用 `StaticCache` 才会按最大长度预分配）。
    - 在 FasterTransformer / Orca 风格的早期推理系统中，为了避免反复拷贝而按 `max_model_len` 一次性预分配连续显存，vLLM 论文实测其有效 KV 显存利用率仅有 **20.4%~38.2%**，高达 **60%~80%** 的 HBM 显存被纯纯浪费！
 2. **静态批处理的“木桶效应”**：把 8 个请求凑成一批送进 GPU，其中 7 个写完 30 个字结束了，却必须占着显存干坐着等第 8 个写完 2000 个字，才能统一释放显存并接纳新请求。
 
@@ -313,11 +323,11 @@
 
 | 对比维度 | 原生 HF Transformers | vLLM（V1 架构） | SGLang | TensorRT-LLM |
 | :--- | :--- | :--- | :--- | :--- |
-| **核心定位** | 模型训练与快速原型验证 | 通用高吞吐生产推理事实标准 | 面向多轮 Agent、前缀复用与热门模型极致加速 | NVIDIA 深度硬件优化的分布式推理引擎 |
+| **核心定位** | 模型训练与快速原型验证 | 通用高吞吐生产推理事实标准 | 面向多轮 Agent（智能体）、前缀复用与热门模型极致加速 | NVIDIA 深度硬件优化的分布式推理引擎 |
 | **显存与前缀管理** | `DynamicCache` 拼接或静态预分配 | PagedAttention 分页 + 块级链式哈希 APC | 分页显存 + RadixAttention 基数树前缀缓存 | Paged KV Cache + 块级复用 |
 | **调度与执行循环** | 静态批处理，Python 同步开销极高 | V1 多进程 ZMQ 隔离 + 统一分块 Prefill + 异步持久化 Batch | 多进程隔离 + 零开销前瞻调度 + 最长前缀优先重排 | 1.0 起默认 **PyTorch 后端**（Python 编排）+ 可选 C++ TRT 引擎；支持多机 TP/PP/EP 与 PD 分离 |
-| **图编译与算子** | Eager 逐算子发射 | `torch.compile` + Full / Piecewise 双模 CUDA Graph | 静态 Decode + Piecewise CUDA Graph + FlashInfer 调优 | PyTorch 后端支持 CUDA Graph；可选传统 TensorRT 编译期整图融合 |
-| **模型与硬件生态** | 生态最全，零门槛 | **开源模型覆盖最全最快**（Dense/MoE/VLM/Mamba），多硬件支持 | 主流旗舰模型（Llama/Qwen/DeepSeek）迭代极快，支持多硬件 | 深度绑定 NVIDIA GPU，旗舰新卡压榨极强 |
+| **图编译与算子** | Eager 逐算子发射（即刻执行，不提前录图） | `torch.compile`（PyTorch 算子融合编译器）+ Full / Piecewise 双模 CUDA Graph | 静态 Decode + Piecewise CUDA Graph + FlashInfer（高性能注意力内核库）调优 | PyTorch 后端支持 CUDA Graph；可选传统 TensorRT 编译期整图融合 |
+| **模型与硬件生态** | 生态最全，零门槛 | **开源模型覆盖最全最快**（Dense 稠密模型 / MoE / VLM 视觉多模态 / Mamba），多硬件支持 | 主流旗舰模型（Llama/Qwen/DeepSeek）迭代极快，支持多硬件 | 深度绑定 NVIDIA GPU，旗舰新卡压榨极强 |
 
 ### 3. 为什么 vLLM 要彻底推翻 V0、重写成 V1 架构？
 
@@ -453,12 +463,12 @@ vLLM 在服务初始化阶段会执行一次精准的**显存摸底探测（Prof
 1. 先把完整的模型权重加载到 GPU 显存中。
 2. 构造一个达到最大单步 Token 预算（`max_num_batched_tokens`）和最大序列数（`max_num_seqs`）的虚拟最坏负载（Dummy Run），空跑一次前向传播，精确测出模型中间激活值（Activations）与临时工作空间在峰值时的显存占用。
 3. 计算可用于 KV Cache 的总预算显存（注意 `gpu_memory_utilization` 是按**整张 GPU 总显存**计算的，因此同卡运行的其他进程显存也会计入消耗；如需精细覆写也可直接指定 `--kv-cache-memory-bytes`）：
-   `可用 KV 显存 = GPU 总显存 × gpu_memory_utilization（默认 0.9） - 模型权重 - 峰值激活 - CUDA Graph 捕获/NCCL 缓冲与非 PyTorch 显存`
-4. 计算单个物理块在**所有层合计**占用的字节数（FlashAttention 后端中每一层各有一张独立 KV 张量，形状为 `[2, num_gpu_blocks, block_size, num_kv_heads, head_size]`，故单块总字节必须乘以总层数 `L`）：
+   `可用 KV 显存 = GPU 总显存 × gpu_memory_utilization（默认 0.9） - 模型权重 - 峰值激活 - CUDA Graph 捕获 / NCCL（NVIDIA 多卡集合通信库）缓冲与非 PyTorch 显存`
+4. 计算单个物理块在**所有层合计**占用的字节数（FlashAttention——利用片上高速 SRAM 分块计算、大幅减少 HBM 读写的高性能注意力内核——后端中每一层各有一张独立 KV 张量，形状为 `[2, num_gpu_blocks, block_size, num_kv_heads, head_size]`，故单块总字节必须乘以总层数 `L`）：
    `单块全层字节数 = block_size × 单 Token 全层 KV 字节数`
-5. 两者相除取整，即得到 `num_gpu_blocks`，随后一次性 `torch.empty(...)` 预分配所有层的物理 KV 张量，运行期间**永不再做 KV 显存的动态 `cudaMalloc`**！
+5. 两者相除取整，即得到 `num_gpu_blocks`，随后一次性 `torch.empty(...)` 预分配所有层的物理 KV 张量，运行期间**永不再做 KV 显存的动态 `cudaMalloc`（CUDA 底层动态显存分配）**！
 
-在单层 GPU 物理显存中，标准 FlashAttention 后端采用的 KV 张量布局通常为 **NHD 格式**：
+在单层 GPU 物理显存中，标准 FlashAttention 后端采用的 KV 张量布局通常为 **NHD 格式**（维度顺序按块内 Token 数 `N` × KV 头数 `H` × 单头维度 `D` 排布）：
 - `kv_cache[0]`（Key）与 `kv_cache[1]`（Value）形状均为 `[num_gpu_blocks, block_size, num_kv_heads, head_size]`。
 
 为了把任意一个新算出来的 Token 的 K、V 快速写进对应的物理块槽位，vLLM 为每个待计算 Token 生成一个一维整数索引 **`slot_mapping[token_idx]`**：
@@ -474,7 +484,7 @@ vLLM 在服务初始化阶段会执行一次精准的**显存摸底探测（Prof
 
 ### 3. 从 V0 写时复制（CoW）到 V1“子请求扇出 + APC 满块共享”的演进
 
-在并行采样（如设置 `n = 4`，让模型对同一个 Prompt 并行生成 4 个候选答案，或束搜索 Beam Search）场景下，如何让多个分支共享 Prompt 的 KV Cache？vLLM V0 与 V1 走出了两代截然不同的工程演进：
+在并行采样（如设置 `n = 4`，让模型对同一个 Prompt 并行生成 4 个候选答案，或束搜索 Beam Search，即每步保留得分最高的若干条候选序列继续扩展）场景下，如何让多个分支共享 Prompt 的 KV Cache？vLLM V0 与 V1 走出了两代截然不同的工程演进：
 
 - **vLLM V0（历史做法：页表级写时复制 CoW）**：在 V0 中，多个子序列直接共享包括最后一个“未写满的半块”在内的全部 Prompt 物理块；当第 1 步 Decode 各分支吐出不同字时，再检查 `ref_cnt > 1` 触发 GPU 块拷贝（Copy-on-Write）。这带来了复杂的块级写时复制状态机和内核拷贝调用。
 - **vLLM V1（现行做法：极简的“前端扇出 + APC 共享满块”）**：**vLLM V1 彻底移除了 `BlockPool` 中的 Copy-on-Write！** 当用户请求 `n = 4` 并行采样时，前端进程（`ParentRequest`）直接将其拆成 4 条独立的子请求送入 `EngineCore`（Beam Search 同样在前端编排）。这 4 条子请求如何共享显存？
@@ -523,8 +533,8 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 1. **分配 `get_new_blocks(n)`**：总是从双向链表**左端（队头）**批量弹出 `n` 个块。如果弹出的块刚好带着旧的 `block_hash`（说明无哈希块已经用完了，不得不淘汰最老的缓存块），先把它从 APC 哈希表 `BlockHashToBlockMap` 中驱逐并清空旧哈希，再把 `ref_cnt` 置为 1。
 2. **缓存命中复活 `touch(blocks)`**：当新请求通过链式哈希在 `BlockHashToBlockMap` 中命中了某个物理块时，如果该块当前的 `ref_cnt == 0`（说明它正躺在空闲链表里等待淘汰），利用侵入式指针 **O(1)** 将它从链表中间直接 `remove()` 救回，并将 `ref_cnt += 1`。
 3. **释放 `free_blocks(blocks)`**：`KVCacheManager.free()` 会按**逆序（从序列尾部到头部）**传入待释放块，先将 `ref_cnt -= 1`，当 `ref_cnt` 归零时：
-   - 如果该块没有哈希（比如请求最后未写满的半块，或未开启缓存），用 `prepend_n` **插到队头**——保证下一次分配立刻优先复用它（LIFO），既提升局部性，又保护后面的缓存块不被驱逐；
-   - 如果该块带有有效的 `block_hash`，用 `append_n` **插到队尾**——天然形成严格的 **LRU（最近最少使用）淘汰队列**；且因为是逆序释放，**同一条请求里最不易被别人共享的尾部块会先入队、先被淘汰，公共前缀头部块留得最久！**
+   - 如果该块没有哈希（比如请求最后未写满的半块，或未开启缓存），用 `prepend_n` **插到队头**——保证下一次分配立刻优先复用它（LIFO，Last In First Out，后进先出），既提升局部性，又保护后面的缓存块不被驱逐；
+   - 如果该块带有有效的 `block_hash`，用 `append_n` **插到队尾**——天然形成严格的 **LRU（Least Recently Used，最近最少使用）淘汰队列**；且因为是逆序释放，**同一条请求里最不易被别人共享的尾部块会先入队、先被淘汰，公共前缀头部块留得最久！**
 4. **越过 `null_block`**：遇到 `block.is_null == True` 的占位块直接跳过，不做任何计数修改。
 
 ### 3. 三层抽象与混合架构协调（Full / SWA / Mamba / MLA）
@@ -588,17 +598,17 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 
 | Block Size 选项 | 末尾内部碎片 | 块表元数据体积 | GPU HBM 访存效率 | APC 前缀缓存命中率 |
 | :--- | :--- | :--- | :--- | :--- |
-| **太小（1 或 4）** | 几乎为 0 | 暴涨 4×~16×，块表查表本身成瓶颈 | **极差**：随机小步跳跃访存破坏合并访存（Coalesced Access），Attention 带宽大幅下滑 | 极高（任意短前缀易对齐） |
-| **工程甜点（16 / 32）** | 极低（平均 8~16 字，< 4%） | 轻量可控 | **高**：单块连续字节足够打满 GPU Warp 突发传输 | **高**：16 Token 粒度对多轮对话与系统指令非常友好 |
+| **太小（1 或 4）** | 几乎为 0 | 暴涨 4×~16×，块表查表本身成瓶颈 | **极差**：随机小步跳跃访存破坏合并访存（Coalesced Access，让相邻线程访问连续地址以合并为一次显存总线传输），Attention 带宽大幅下滑 | 极高（任意短前缀易对齐） |
+| **工程甜点（16 / 32）** | 极低（平均 8~16 字，< 4%） | 轻量可控 | **高**：单块连续字节足够打满 GPU Warp（线程束，32 个同步执行的并行硬件线程）突发传输 | **高**：16 Token 粒度对多轮对话与系统指令非常友好 |
 | **太大（128 / 256）** | 明显增大（短请求浪费高） | 极小 | 极高 | **明显下降**：必须完整凑齐 256 个一字不差的 Token 才能命中 1 块 |
 
-因此，vLLM 对标准 MHA/GQA 模型默认选定 **`block_size = 16`**（在 FlashMLA 等特定底层内核要求下会选用 64），在三个维度间取得最佳平衡。
+因此，vLLM 对标准 MHA/GQA 模型默认选定 **`block_size = 16`**（在 FlashMLA——专为 DeepSeek MLA 架构优化的分页注意力内核——等特定底层要求下会选用 64），在三个维度间取得最佳平衡。
 
 ### 2. 窥探手写 CUDA 内核：`reshape_and_cache_flash_kernel`
 
 每一步前向计算算出新 Token 的 K 和 V 向量后，必须立刻把它们按 `slot_mapping` 散写（Scatter）到非连续的物理块池中。这个每层都要跑一遍的高频热路径，由 `csrc/cache_kernels.cu` 中的手写 CUDA 内核完成，内部暗藏三个教科书级的 GPU 优化细节：
 
-1. **线程块映射（1 Block = 1 Token）**：启动 `num_tokens` 个 CUDA Thread Block，每个 Block 负责把 1 个 Token 的全部 `num_kv_heads × head_size` 个元素写入目标物理块，线程间完全无锁、全并行。
+1. **线程块映射（1 Block = 1 Token）**：启动 `num_tokens` 个 CUDA Thread Block（线程块，GPU 调度到单个 SM 上协同执行的一组线程），每个 Block 负责把 1 个 Token 的全部 `num_kv_heads × head_size` 个元素写入目标物理块，线程间完全无锁、全并行。
 2. **Padding 哨兵（`slot_idx < 0` 直接返回）**：后面第 03 篇会讲到，为了命中静态录制的 CUDA Graph，引擎常常会把 13 个真实 Token 补齐（Pad）成 16 个送进 GPU。对于多出来的 3 个假 Token，vLLM 只需把它们的 `slot_mapping` 填为 **`-1`**——内核入口第一行就是 `if (slot_idx < 0) return;`，直接空转跳过，绝不污染任何真实物理块的 KV 数据！
 3. **128-bit 向量化访存 + 在线 FP8 量化**：GPU 读取或写入 HBM 时，如果每个线程每次只写 2 字节（1 个 BF16），显存控制器效率极低。内核使用 `vectorize_with_alignment<VEC_SIZE>`（BF16 下 `VEC_SIZE = 8`，即单条指令读写 **16 字节 = 128-bit**），最大化合并内存事务（Coalesced Memory Access）；更妙的是，如果用户开启了 `--kv-cache-dtype fp8`，内核在搬运的**同一条寄存器流水线里顺手乘以缩放因子并转换为 FP8**，不增加任何额外的显存读写遍数！
 
@@ -606,8 +616,8 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 
 上面讲的是把新 KV **写进**物理块；而在真正算 Self-Attention 时，GPU 是怎么从离散的物理块里把整条历史 KV **高速读出来**的？
 1. **传入二维块表与序列长度**：Worker 把形状为 `[num_reqs, max_blocks_per_req]` 的二维整数张量 `block_table` 和一维 `seq_lens` 传给 FlashAttention / FlashInfer 分页内核；
-2. **块级遍历与片上归约**：对每个请求，内核按逻辑块索引 `i = 0, 1, ..., ceil(seq_len / block_size) - 1` 查 `phys_id = block_table[req_id, i]`，定位到物理块 `kv_cache[phys_id]` 的起始显存地址，一次性将整块 16 个 Token 的 K 和 V 加载进 SM 片上 SRAM 做局部注意力得分计算，并通过 Online Softmax 逐块合并结果；
-3. **为何“非连续”并不慢**：只有**跨块跳转**时指针才是不连续的，**每一个物理块内部的 16 个 Token 在 HBM 里依然 100% 物理连续**！只要 `block_size ≥ 16`，每个块内的数据宽度就足以让 GPU 线程束（Warp，32 个并行硬件线程）触发高效的合并访存，因此查表读路径几乎没有额外带宽损失。
+2. **块级遍历与片上归约**：对每个请求，内核按逻辑块索引 `i = 0, 1, ..., ceil(seq_len / block_size) - 1` 查 `phys_id = block_table[req_id, i]`，定位到物理块 `kv_cache[phys_id]` 的起始显存地址，一次性将整块 16 个 Token 的 K 和 V 加载进 SM 片上 SRAM 做局部注意力得分计算，并通过 Online Softmax（在线分块归一化算法，无需把整条长序列的注意力矩阵写回 HBM 就能逐块合并结果）完成最终计算；
+3. **为何“非连续”并不慢**：只有**跨块跳转**时指针才是不连续的，**每一个物理块内部的 16 个 Token 在 HBM 里依然 100% 物理连续**！只要 `block_size ≥ 16`，每个块内的数据宽度就足以让 GPU 线程束（Warp）触发高效的合并访存，因此查表读路径几乎没有额外带宽损失。
 
 ---
 
@@ -622,7 +632,7 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 
 - **真实性能收益**：把 KV 显存利用率提升 2×~4× 后，同一张 GPU 能同时承载的并发请求数（Batch Size）直接翻倍。结合第 00 篇的 Roofline 物理定律，在 Decode 显存带宽受限阶段把 Batch Size 翻倍，**系统端到端吞吐量通常能直接提升 2× 到 4×**，且在数学上与连续 Attention 完全等价（注：由于 GPU 浮点归约顺序随 Batch 组合略有差异，不同批次间未必逐比特一致）。
 - **适用边界与代价**：
-  - PagedAttention 引入了“查块表再寻址”的间接访问，因此底层依赖专门适配分页 KV 的高性能内核（FlashAttention 2/3、FlashInfer、FlashMLA，或 PyTorch 较新引入的 FlexAttention 分页后端），而最基础的连续 `scaled_dot_product_attention` 无法直接读取离散块。
+  - PagedAttention 引入了“查块表再寻址”的间接访问，因此底层依赖专门适配分页 KV 的高性能内核（FlashAttention 2/3、FlashInfer、FlashMLA，或 PyTorch 较新引入的 FlexAttention 可编程灵活注意力分页后端），而最基础的连续 `scaled_dot_product_attention` 无法直接读取离散块。
   - 如果业务场景永远是单并发（`Batch Size = 1`）且无共享前缀，分页显存带来的并发红利无从体现；它的真正威力在**中高并发在线服务、长上下文对话与多候选并行采样**中才会彻底释放。
 
 显存墙拆掉了，GPU 终于能同时装下上百个并发请求。但紧接着第二个大坑立刻扑面而来：**这上百个长短不一、处于不同阶段的请求，每一步究竟该怎么调度上 GPU 计算，才能既把算力吃满，又不让在线用户卡顿？** 下一章我们拆解 vLLM V1 的心脏——**连续批处理、统一调度器与 Chunked Prefill**。
@@ -815,10 +825,10 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
    正在运行的请求已经占用了大量 KV Cache 物理块，且用户正在盯着屏幕等下一个字。优先让 `running` 队列拿到 Token 预算并尽快跑完吐出 EOS，既能保住极低的 ITL，又能最快释放物理块池。如果极端情况下仅 `running` 里的在线 Decode 数就超过了 `token_budget`（例如 `max_num_seqs` 设得很大而预算较小），排在后面的 `running` 请求会被平滑顺延到下一步再跑。
 2. **`long_prefill_token_threshold` 防饥饿旋钮**：
    如果 `max_num_batched_tokens` 设得很大（如 8192）以追求高吞吐，但偶尔来了个 32K 的超长 Prompt，它单步就可能吃掉整整 8192 预算。此时可配置 `--long-prefill-token-threshold`（如 2048），限制单个超长 Prefill 请求每步最多只切 2048 Token，把剩余预算公平分给其他中等长度的排队请求。
-3. **本步发生抢占或 FCFS 队头显存不足**：
-   如果连 `running` 队列都显存吃紧到不得不抢占，阶段三直接跳过；同样，在默认 FCFS 策略下，如果 `waiting` 队头的超长请求当前分不到块，`break` 会暂停接纳后续请求（保证先到先服务的公平性，但也可能引起短暂的等待队列队头阻塞）。此外，多模态请求还受 `encoder_budget` 约束，且需要异步准备语法或远端 KV 的请求会暂留于 `WAITING_FOR_FSM` / `WAITING_FOR_REMOTE_KVS` 状态，不阻塞其他普通请求。
+3. **本步发生抢占或 FCFS（First-Come First-Served，先到先服务）队头显存不足**：
+   如果连 `running` 队列都显存吃紧到不得不抢占，阶段三直接跳过；同样，在默认 FCFS 策略下，如果 `waiting` 队头的超长请求当前分不到块，`break` 会暂停接纳后续请求（保证先到先服务的公平性，但也可能引起短暂的等待队列队头阻塞）。此外，多模态请求还受 `encoder_budget` 约束，且需要异步准备语法编译（`WAITING_FOR_FSM`，其中 FSM 即有限状态机，用于约束输出严格符合 JSON 等结构化格式）或远端 KV（`WAITING_FOR_REMOTE_KVS`）的请求会暂留等待，不阻塞其他普通请求。
 4. **APC 命中的“按块对齐 + `prompt_length - 1`”边界规则**：
-   前缀缓存命中是**严格按 `block_size` 向下对齐**的，且最大跳过长度不会超过 `prompt_length - 1`（因为至少要重算末尾部分以产出预测第 1 个生成字的 Logits）。举两个具体例子（`block_size = 16`）：
+   前缀缓存命中是**严格按 `block_size` 向下对齐**的，且最大跳过长度不会超过 `prompt_length - 1`（因为至少要重算末尾部分以产出预测第 1 个生成字的 Logits，即 Softmax 之前模型输出层的原始候选词打分向量）。举两个具体例子（`block_size = 16`）：
    - 1,000 Token 的 Prompt（末尾半块 8 字本来就不会入缓存）：最多命中 62 个满块（992 Token），重算末尾 **8 个 Token**；
    - 1,024 Token 的 Prompt（刚好 64 个满块）：命中上限被卡在 `1024 - 1 = 1023`，再按 16 向下对齐为 63 个满块（1,008 Token），重算最后 **1 个整块（16 个 Token）**！
 
@@ -834,10 +844,10 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
 
 在老版 vLLM V0 里，被抢占的请求有两种处理方式：**Swap（把 KV Cache 换出到主机 CPU 内存，等显存空出来再换回）** 和 **Recomputation（直接丢弃 KV Cache，等显存空出来把已生成内容拼回 Prompt 重新 Prefill）**。
 
-但在 vLLM V1 中，团队果断**彻底移除了抢占路径上的 Swap-to-CPU 机制**（注：这里仅指抢占模式；如果需要把冷 KV 卸载到主机内存做二级缓存，V1 通过独立的 `OffloadingConnector` / LMCache 插件承接），全部统一为**重算式抢占（Recomputation Preemption）**。
+但在 vLLM V1 中，团队果断**彻底移除了抢占路径上的 Swap-to-CPU 机制**（注：这里仅指抢占模式；如果需要把冷 KV 卸载到主机内存做二级缓存，V1 通过独立的 `OffloadingConnector` / LMCache 开源 KV 缓存卸载插件承接），全部统一为**重算式抢占（Recomputation Preemption）**。
 
 让我们实事求是地算一笔账——在 **4×H100 (TP=4)** 上抢占一条 8K 上下文的 Llama-3-70B 请求：
-- **纯计算耗时对比**：单看纯重算，8K Token 在 70B 模型上的 Prefill 计算量高达 `2 × 70B × 8,192 ≈ 1.15 PFLOP`，在 4×H100（~3.96 PFLOPS 峰值）上即使按 100% 峰值也要 **~290 ms**，实测约 **400~600 ms**；而把每卡 640 MB 的 KV 通过 PCIe Gen5（~25~50 GB/s）换出再换回，单程只需约 13~26 ms。也就是说，**如果完全没有任何前缀缓存、每次都要全量重算 8K，Swap 其实比纯重算更快！**
+- **纯计算耗时对比**：单看纯重算，8K Token 在 70B 模型上的 Prefill 计算量高达 `2 × 70B × 8,192 ≈ 1.15 PFLOP`（1 PFLOP = 千万亿次浮点运算），在 4×H100（~3.96 PFLOPS 峰值）上即使按 100% 峰值也要 **~290 ms**，实测约 **400~600 ms**；而把每卡 640 MB 的 KV 通过 PCIe Gen5（第五代外设互联总线，连接 GPU 与主机 CPU 内存的高速通道，有效带宽 ~25~50 GB/s）换出再换回，单程只需约 13~26 ms。也就是说，**如果完全没有任何前缀缓存、每次都要全量重算 8K，Swap 其实比纯重算更快！**
 - **那为什么 vLLM V1 依然坚决砍掉 Swap？真正压倒性的工程理由有三条**：
   1. **大幅消除架构复杂度**：砍掉 Swap 就彻底消灭了 `swapped` 第三条队列、庞杂的 CPU 物理块池管理器以及 GPU↔CPU 异步拷贝流的同步状态机，才换来了 V1 极简高速的统一调度器；
   2. **抢占在健康集群中本应极少发生**：只要容量规划合理（第 06 篇详解），`vllm:num_preemptions_total` 长期应接近 0，为了极低频的极端事件把整个引擎的热路径拖重得不偿失；
@@ -877,7 +887,7 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
   - 根据 Orca 与 vLLM 的基准实测，连续批处理相比静态批处理在请求长度分布不均的流量下可带来数倍吞吐提升；
   - 根据 Sarathi-Serve 与 vLLM V1 的混批基准测试，开启 Chunked Prefill 后，在混合长短 Prompt 的生产负载下能显著削平 **P99 字间延迟（ITL）尖刺**（具体降幅取决于长 Prompt 占比与预算设置），彻底告别“看字看到一半屏幕卡死一两秒”的糟糕体验。
 - **适用边界（何时需要跨出单卡？）**：
-  - 当业务同时充斥着超长上下文（例如 64K~128K Token 的代码库分析或长文档 RAG）且对 **TTFT（< 1s）** 和 **P99 ITL（< 50ms）** 都有极端严苛的双重 SLA 时，单靠同卡混排的 Chunked Prefill 依然会摸到硬件物理极限——无论怎么切分，超长 Prefill 都会持续拉高同卡 Decode 的单步延迟。
+  - 当业务同时充斥着超长上下文（例如 64K~128K Token 的代码库分析或长文档 RAG，即 Retrieval-Augmented Generation 检索增强生成）且对 **TTFT（< 1s）** 和 **P99 ITL（< 50ms）** 都有极端严苛的双重 SLA 时，单靠同卡混排的 Chunked Prefill 依然会摸到硬件物理极限——无论怎么切分，超长 Prefill 都会持续拉高同卡 Decode 的单步延迟。
   - 到了这个规模，就需要祭出集群级解耦架构——**PD 分离（Prefill-Decode Disaggregation）**，把 Prefill 和 Decode 彻底拆到两套独立硬件池上跑（第 05 篇详述）。
 
 到这里，我们已经把 GPU 里的显存（第 01 篇）和调度算法（第 02 篇）全部榨干了。但当你把这套系统部署到最新一代 H100/B200 显卡上跑小模型或高并发时，却会撞上一个意想不到的瓶颈：**GPU 算得太快，Python CPU 指挥不过来了！** 下一章我们拆解 vLLM V1 架构重写的灵魂——**多进程 ZMQ 隔离、持久化 Batch、零开销异步循环与分段 CUDA Graph**。
@@ -917,7 +927,7 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
 2. **每步全量重建张量（Per-Step Rebuild）**：即便 Batch 里 64 个请求有 62 个都是老面孔，老架构依然每一步重新用 Python 循环拼接整批元数据和页表，再反复触发 `torch.tensor(..., device="cuda")` 和高频显存拷贝。
 3. **CUDA Kernel 启动开销（Launch Overhead）**：一个 80 层的 Transformer 前向传播，包含 RMSNorm、QKV 投影、RoPE、KV 写入、Attention、O 投影、残差相加、SwiGLU/MoE 等 **800 到 1500 个独立小算子**。CPU 每发射一个 CUDA Kernel 约耗时 **5~15 微秒**；1000 个算子光靠 Python 逐个发射就要花 **5~15 毫秒**——比 GPU 真正干活的时间还要长！
 
-反映在 GPU 性能剖析（Nsight Systems Trace）时间线上，就是一片触目惊心的**GPU 气泡（Idle Bubbles）**：
+反映在 GPU 性能剖析（Nsight Systems，NVIDIA 官方的 CPU/GPU 时间线剖析工具）时间线上，就是一片触目惊心的**GPU 气泡（Idle Bubbles）**：
 
 ```text
   [vLLM V0 同步模式下的典型时间线] ── GPU 大量时间在干等 CPU！
@@ -930,7 +940,7 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
 
 ## 二、vLLM V1 的三层多进程彻底隔离架构
 
-为了把所有脏活累活彻底赶出 GPU 关键路径，vLLM V1 采用了类似现代浏览器（UI 进程 / 渲染进程 / GPU 进程）或数据库内核的**三层多进程隔离架构**，进程之间抛弃了缓慢的 Python `multiprocessing.Queue` + `pickle`，改用超低延迟的 **ZeroMQ（ZMQ IPC / TCP）+ `msgspec` 二进制编解码**。
+为了把所有脏活累活彻底赶出 GPU 关键路径，vLLM V1 采用了类似现代浏览器（UI 进程 / 渲染进程 / GPU 进程）或数据库内核的**三层多进程隔离架构**，进程之间抛弃了缓慢的 Python `multiprocessing.Queue` + `pickle`，改用超低延迟的 **ZeroMQ（ZMQ IPC 进程间通信 / TCP）+ `msgspec` 二进制编解码**。
 
 ```text
                         [ 客户端 HTTP / OpenAI API 请求 ]
@@ -981,9 +991,9 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
 ### 3. 执行器与多卡协同：`UniProcExecutor` vs `MultiprocExecutor`
 
 - **单卡模式（`TP = 1`）**：默认走 **`UniProcExecutor`**，GPU Worker 直接运行在 `EngineCore` 进程内部，省去一次多余的本地进程跳转，仅保留前端 `AsyncLLM` 与 `EngineCore` 之间的 ZMQ 隔离。
-- **多卡模式（`TP > 1`）**：`EngineCore` 通过 **`MultiprocExecutor`** 的 `collective_rpc`（底层走共享内存队列 SHM 或 ZMQ）向 N 个独立的 `GPUWorker` 进程广播调度指令；一旦任意子进程崩溃，监控线程会立刻向上层传播 **`EngineDeadError`** 防止服务假死。
-- **`unique_reply_rank` 巧思**：在多卡协同算完前向和采样后，最终产出的新 Token ID 在同层所有 TP 卡上是完全一致的。vLLM 设置 `unique_reply_rank = self.output_rank`（即**最后一个流水线并行 PP 阶段的 TP Rank 0**；仅当 `PP = 1` 时等于全局 Rank 0），只让这一张卡把 `ModelRunnerOutput` 回传给 `EngineCore`，其余卡只管干活免回传，在 TP=8 下直接砍掉 87.5% 的冗余 IPC 载荷！
-- **多副本 DP + MoE 协同**：在数据并行（DP）模式下，每个 DP Rank 运行独立的 `EngineCore` 进程，由 DP Coordinator 协调步调（MoE 场景下空闲 Rank 会执行轻量 Dummy Batch 以配合全集群 All-to-All 同步）。
+- **多卡模式（`TP > 1`）**：`EngineCore` 通过 **`MultiprocExecutor`** 的 `collective_rpc`（底层走共享内存队列 SHM，即 Shared Memory，或 ZMQ）向 N 个独立的 `GPUWorker` 进程广播调度指令；一旦任意子进程崩溃，监控线程会立刻向上层传播 **`EngineDeadError`** 防止服务假死。
+- **`unique_reply_rank` 巧思**：在多卡协同算完前向和采样后，最终产出的新 Token ID 在同层所有 TP 卡上是完全一致的。vLLM 设置 `unique_reply_rank = self.output_rank`（即**最后一个流水线并行 PP 阶段的 TP Rank 0**，其中 Rank 为分布式进程编号；仅当 `PP = 1` 时等于全局 Rank 0），只让这一张卡把 `ModelRunnerOutput` 回传给 `EngineCore`，其余卡只管干活免回传，在 TP=8 下直接砍掉 87.5% 的冗余 IPC 载荷！
+- **多副本 DP + MoE 协同**：在数据并行（DP）模式下，每个 DP Rank 运行独立的 `EngineCore` 进程，由 DP Coordinator 协调步调（MoE 场景下空闲 Rank 会执行轻量 Dummy Batch 以配合全集群 All-to-All 全对全专家路由同步，详见第 05 篇）。
 
 ---
 
@@ -1007,10 +1017,10 @@ GPU Worker 里的 `GPUModelRunner`（在当前模块化重构后的 `vllm/v1/wor
 2. **`InputBuffers`（持久化静态 GPU 缓冲区）**：服务启动时按 `max_num_tokens` 和 `max_num_reqs` 在 GPU 上**一次性预分配好固定显存基地址**的静态张量：
    - `input_ids`（`[max_num_tokens]`）
    - `positions`（`[max_num_tokens]`）
-   - `query_start_loc`（`[max_num_reqs + 1]`，类似 CSR 稀疏矩阵的行偏移数组，用来在单个扁平一维张量里精确界定每个变长请求的起止范围）
+   - `query_start_loc`（`[max_num_reqs + 1]`，类似 CSR 压缩稀疏行格式的行偏移数组，用来在单个扁平一维张量里精确界定每个变长请求的起止范围）
    - `seq_lens`（`[max_num_reqs]`）
 
-每次前向计算只需把小体积的增量输入从锁页内存（Pinned CPU Buffer）拷入固定位置，生成的 `InputBatch` 只是对这些持久化缓冲区的**零分配、显存基地址固定的切片视图（Slice View）**！这不仅彻底消灭了每步的 `cudaMalloc` 与 Python 对象重建，更顺手满足了后面 CUDA Graph 最苛刻的前提——**输入张量的显存指针地址永远恒定不变**！
+每次前向计算只需把小体积的增量输入从锁页内存（Pinned CPU Buffer，禁止操作系统换出到磁盘、支持 GPU 直接异步高速拷贝的主机内存）拷入固定位置，生成的 `InputBatch` 只是对这些持久化缓冲区的**零分配、显存基地址固定的切片视图（Slice View）**！这不仅彻底消灭了每步的 `cudaMalloc` 与 Python 对象重建，更顺手满足了后面 CUDA Graph 最苛刻的前提——**输入张量的显存指针地址永远恒定不变**！
 
 ---
 
@@ -1078,7 +1088,7 @@ NVIDIA 提供的 **CUDA Graph** 技术，可以理解为 GPU 世界的“宏录�
 
 ### 2. vLLM V1 的神来之笔：在 Attention 边界“切开”计算图
 
-vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（Inductor 算子融合）玩了一手极其精妙的 **Piecewise CUDA Graph（分段 CUDA Graph）**。
+vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（借助内置的 Inductor 编译器后端自动将多个小算子融合为高效内核）玩了一手极其精妙的 **Piecewise CUDA Graph（分段 CUDA Graph）**。
 
 它的洞察直击 Transformer 结构本质：
 - 整个 80 层大模型里，**只有 Self-Attention 这一个算子**关心“这批 Token 分别属于哪几个请求、各自有多长历史、页表长什么样”；
@@ -1114,15 +1124,15 @@ vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（Inductor 算子融合）玩�
 
 ### 3. 多后端高性能 Attention 路由矩阵
 
-在被切出来的 Attention 动态边界上，vLLM V1（`vllm/v1/attention/backends/`）会根据 GPU 架构（Ampere / Hopper / Blackwell）和模型形态自动路由到最优底层内核：
+在被切出来的 Attention 动态边界上，vLLM V1（`vllm/v1/attention/backends/`）会根据 GPU 架构（Ampere 如 A100 / Hopper 如 H100 / Blackwell 如 B200）和模型形态自动路由到最优底层内核：
 
 | Attention 后端 | 适用硬件与模型 | 核心工程特点 |
 | :--- | :--- | :--- |
-| **FlashAttention (FA2 / FA3)** | NVIDIA Ampere (A100) / Hopper (H100) 主力通用后端 | 完美支持变长 Chunked Prefill 混批与 Paged KV Cache，FA3 深度利用 Hopper TMA 与 WGMMA 异步指令 |
+| **FlashAttention (FA2 / FA3)** | NVIDIA Ampere (A100) / Hopper (H100) 主力通用后端 | 完美支持变长 Chunked Prefill 混批与 Paged KV Cache，FA3 深度利用 Hopper 架构的 TMA（张量内存异步搬运引擎）与 WGMMA（线程束组异步矩阵乘加指令） |
 | **FlashInfer** | 高并发 Decode、FP8 KV Cache、多种自定义注意力变体 | 极致的模板化内核与负载平衡调度，对高并发 Decode 与投机解码验证优化极深 |
 | **FlashMLA / MLA 家族** | DeepSeek-V2 / V3 / R1 等 MLA 模型 | 专为低维潜向量分页存储与权重吸收（Weight Absorption）定制，大幅压缩显存与带宽 |
-| **Mamba / 线性注意力后端** | Jamba / Qwen3-Next / MiniMax 等混合架构 | 管理固定大小的循环状态（SSM State）更新，兼容前缀缓存跨块状态迁移 |
-| **Triton Unified Attention** | 跨平台（AMD ROCm / 特殊 Head 维度 / 快速原型） | 纯 Python Triton 编写，免去繁琐 C++ 编译，泛化能力极强 |
+| **Mamba / 线性注意力后端** | Jamba / Qwen3-Next / MiniMax 等混合架构 | 管理固定大小的循环状态（SSM State，状态空间模型隐状态）更新，兼容前缀缓存跨块状态迁移 |
+| **Triton Unified Attention** | 跨平台（AMD ROCm 计算平台 / 特殊 Head 维度 / 快速原型） | 使用 Triton（OpenAI 开源的类 Python GPU 核函数语言）编写，免去繁琐 C++ 编译，泛化能力极强 |
 
 ---
 
@@ -1163,7 +1173,7 @@ vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（Inductor 算子融合）玩�
 ### 一、前置背景：为什么前缀缓存数学上 100% 等价？
 
 先看一眼真实线上业务的流量分布，你会发现大模型每天在干海量无意义的重复劳动：
-- **多轮对话与 Coding Agent**：第 1 轮发了 4,000 字的 System Prompt 和几十个工具（Tool）定义；第 2 轮把第 1 轮问答拼在后面发过去；到了第 15 轮，整段 12,000 字的输入里，前面 **95%** 和第 14 轮一字不差！
+- **多轮对话与 Coding Agent**：第 1 轮发了 4,000 字的 System Prompt（系统提示词，设定模型角色与规则的固定前置指令）和几十个工具（Tool）定义；第 2 轮把第 1 轮问答拼在后面发过去；到了第 15 轮，整段 12,000 字的输入里，前面 **95%** 和第 14 轮一字不差！
 - **企业知识库问答（RAG）**：100 个员工同时对着同一份 20,000 字的财报或技术手册提问，前 20,000 字完全相同，只有最后一行问题不同。
 
 在 Decoder-only Transformer 里，注意力机制带有严格的**因果掩码（Causal Mask）**：第 `i` 个 Token 只能关注第 `0` 到第 `i` 个 Token，绝对看不到后面的第 `i + 1` 个 Token。
@@ -1188,8 +1198,8 @@ vLLM V1 的自动前缀缓存（默认开启 `--enable-prefix-caching`）完全�
   块 3: hash(0xE5F6, [T48..63], ext) = 0x9988 ─► 未命中！(GPU 重算)
 ```
 
-- **因果完整性与哈希算法选择**：只要块 2 的哈希对上了，在启用 `--prefix-caching-hash-algo sha256`（或 `sha256_cbor`）等密码学哈希算法时，几乎可以零碰撞地保证从第 0 个字到第 47 个字的整条前缀一字不差（早期 Python 内置 `hash()` 存在进程间随机化与 64 位碰撞风险，因此 vLLM 提供了 `sha256` / `xxhash` 等可选算法，并用全局种子 `NONE_HASH` 初始化第 0 块父哈希）。
-- **为什么必须加入 `extra_keys`？** 现代推理不止有纯文本——如果两个请求发了完全相同的文本 `"请描述这张图"`，但附带了**两张不同的图片**，或者挂载了**不同的 LoRA 微调权重**、使用了不同的 `Prompt Embeddings`，没有 `extra_keys` 就会发生严重的缓存串台！vLLM 把多模态图片内容哈希、LoRA Adapter ID、缓存盐值（Cache Salt，用于多租户隔离）全部塞进 `extra_keys`，彻底杜绝跨上下文污染。
+- **因果完整性与哈希算法选择**：只要块 2 的哈希对上了，在启用 `--prefix-caching-hash-algo sha256`（或基于确定性 CBOR 二进制编码的 `sha256_cbor`）等密码学哈希算法时，几乎可以零碰撞地保证从第 0 个字到第 47 个字的整条前缀一字不差（早期 Python 内置 `hash()` 存在进程间随机化与 64 位碰撞风险，因此 vLLM 提供了密码学 `sha256` 与高速非加密 `xxhash` 等可选算法，并用全局种子 `NONE_HASH` 初始化第 0 块父哈希）。
+- **为什么必须加入 `extra_keys`？** 现代推理不止有纯文本——如果两个请求发了完全相同的文本 `"请描述这张图"`，但附带了**两张不同的图片**，或者挂载了**不同的 LoRA（Low-Rank Adaptation，低秩适配微调插件，可在共享底座模型上动态切换业务权重）**、使用了不同的 `Prompt Embeddings`（直接传入的输入嵌入向量），没有 `extra_keys` 就会发生严重的缓存串台！vLLM 把多模态图片内容哈希、LoRA Adapter ID、缓存盐值（Cache Salt，用于多租户隔离）全部塞进 `extra_keys`，彻底杜绝跨上下文污染。
 
 ### 三、零成本生命周期与 `BlockHashToBlockMap` 的 Python 工程细节
 
@@ -1202,7 +1212,7 @@ vLLM V1 的自动前缀缓存（默认开启 `--enable-prefix-caching`）完全�
 
 #### 隐藏在源码里的 Python GC 避坑细节：`gc_untrack({})` 与 `gc.freeze()`
 
-在大显存多卡机器或外接主机内存缓存池上，`BlockHashToBlockMap` 字典里可能同时躺着**几十万甚至上百万个缓存块条目**。如果用普通 Python 字典直接存 `dict[Hash, KVCacheBlock]`，一旦 Python 的分代循环垃圾回收器（Cyclic GC）触发全量扫描，遍历几十万个带引用的对象瞬间就会造成 **30~100 毫秒的“世界停止（STW）”毛刺**，直接击穿推理延迟 SLA！
+在大显存多卡机器或外接主机内存缓存池上，`BlockHashToBlockMap` 字典里可能同时躺着**几十万甚至上百万个缓存块条目**。如果用普通 Python 字典直接存 `dict[Hash, KVCacheBlock]`，一旦 Python 的分代循环垃圾回收器（Cyclic GC）触发全量扫描，遍历几十万个带引用的对象瞬间就会造成 **30~100 毫秒的“世界停止（STW，Stop-The-World）”毛刺**，直接击穿推理延迟 SLA！
 
 vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 - 主映射表 `_cache` **只存纯整数 `block_id`（`dict[BlockHashWithGroupId, int]`）**，不直接嵌套 `KVCacheBlock` 对象引用；
@@ -1221,14 +1231,14 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 | **底层数据结构** | **扁平链式哈希表** + 侵入式双向链表 LRU | **压缩前缀树（Radix Tree）**，树边存可变长 Token 切片 |
 | **匹配粒度** | 按固定 `block_size`（如 16 Token）对齐匹配 | 动态分裂树边，默认 `page_size = 1` 即可做到逐 Token 细粒度复用 |
 | **查询与维护开销** | **单块 O(1)、单请求 O(块数)**，无树分裂/合并维护成本 | **单请求 O(前缀长度)** 树遍历 + 节点分裂与引用计数维护 |
-| **调度协同与扩展性** | 极易广播扁平事件（`BlockStored`/`BlockRemoved`）给外部路由器和 LMCache；易与混合架构整合 | 原生深度配合 **LPM（最长前缀优先）** 调度重排，在树状分支采样和复杂多轮 Agent 中命中率极其亮眼 |
+| **调度协同与扩展性** | 极易广播扁平事件（`BlockStored`/`BlockRemoved`）给外部路由器和 LMCache；易与混合架构整合 | 原生深度配合 **LPM（Longest Prefix Match，最长前缀优先）** 调度重排，在树状分支采样和复杂多轮 Agent 中命中率极其亮眼 |
 
 ### 五、APC 生产落地三大避坑指南
 
 1. **千万别把动态变量放在 System Prompt 最开头！**
    很多业务喜欢在 System Prompt 第一行写 `Current time: 2026-05-01 14:23:05` 或 `Request ID: uuid-xxxx`。由于链式哈希像多米诺骨牌，**第 0 块只要变了一个字符，后面几万字的所有块哈希全部改变，缓存命中率瞬间跌成 0%！** 铁律：**静态不变的指令和文档放最前面，动态时间戳、用户 ID 和提问放最末尾**。
 2. **注意 16-Token 块对齐**：如果一段共享提示词有 31 个 Token 而 `block_size = 16`，只有前 16 个能成满块命中，后 15 个每次都要重算；对极短的公共前缀无需过度期待。
-3. **多副本部署需要 KV-Aware 路由**：如果后端跑了 8 个独立的 vLLM 实例（DP=8），前端负载均衡器还用纯随机轮询（Round-Robin），同一位用户的第 2 轮对话被随机打到另一台机器上，本地 APC 依然会 Miss！大规模集群务必配合**前缀感知路由器（KV-Aware Router / Session Affinity）**，把共享前缀的请求粘到同一台节点。
+3. **多副本部署需要 KV-Aware 路由**：如果后端跑了 8 个独立的 vLLM 实例（DP=8），前端负载均衡器还用纯随机轮询（Round-Robin），同一位用户的第 2 轮对话被随机打到另一台机器上，本地 APC 依然会 Miss！大规模集群务必配合**前缀感知路由器（KV-Aware Router / 会话亲和性 Session Affinity）**，把共享前缀的请求粘到同一台节点。
 
 ---
 
@@ -1294,7 +1304,7 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 如果草稿单步平均接受率为 `α`（例如 `α = 0.8`），猜测步数 `K = 4`，则单次验证平均期望产出 Token 数为：
 `E[tokens] = (1 - α^(K+1)) / (1 - α) = (1 - 0.8^5) / (1 - 0.8) ≈ 3.36 个 Token`！
 
-> **vLLM V1 实践补充**：在 vLLM V1 中，EAGLE / MTP 起草器默认以贪心方式提出草稿（不传 `draft_probs`，等价于把 `q` 视为 one-hot 分布，以目标概率 `p(x)` 直接接受），N-gram 同样无 `q` 分布；而在贪心解码（`temperature = 0`）下，拒绝采样退化为最简单的 `argmax` 精确比对。
+> **vLLM V1 实践补充**：在 vLLM V1 中，EAGLE / MTP 起草器默认以贪心方式提出草稿（不传 `draft_probs`，等价于把 `q` 视为 one-hot 分布——即 100% 概率押在单个预测词上，以目标概率 `p(x)` 直接接受），N-gram 同样无 `q` 分布；而在贪心解码（温度参数 `temperature = 0`，即关闭随机采样）下，拒绝采样退化为最简单的 `argmax`（直接取最高分候选词）精确比对。
 
 ### 八、vLLM V1 的四大起草器家族与工程实现
 
@@ -1302,14 +1312,14 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 
 | 起草路线 | 工作原理 | 额外显存与耗时 | 典型平均接受步数与最佳场景 |
 | :--- | :--- | :--- | :--- |
-| **EAGLE / EAGLE-3** | EAGLE-1/2 复用目标模型末层隐状态接单层解码头（共享 Embedding 与 LM Head）；**EAGLE-3 进一步融合浅/中/深多层隐状态** | 轻量（70B 目标模型约 0.8B+），起草耗时 < 1.5 ms，支持独立 CUDA Graph | 接受率极高（均产 **2.5~4.0** 字/步），通用对话与代码全能首选 |
+| **EAGLE / EAGLE-3** | 复用目标模型隐状态的轻量起草架构：EAGLE-1/2 接单层解码头（共享 Embedding 与 LM Head）；**EAGLE-3 进一步融合浅/中/深多层隐状态** | 轻量（70B 目标模型约 0.8B+），起草耗时 < 1.5 ms，支持独立 CUDA Graph | 接受率极高（均产 **2.5~4.0** 字/步），通用对话与代码全能首选 |
 | **MTP（Multi-Token Prediction）** | 原生利用模型自带的多步预测头（如 DeepSeek-V3/R1 训练时内置的 MTP 模块），无需训练外部草稿模型 | 极小（原生权重自带） | 均产 **2.0~3.0** 字/步，DeepSeek 系列开箱即用 |
-| **N-gram / Suffix 匹配** | **零额外模型参数！** 直接从当前 Prompt 和已生成历史里检索重复出现的 N-gram 片段作为草稿 | **0 字节额外权重**，耗时微秒级 | 代码补全、文档改写、RAG 摘录等高重复场景轻松 **2×~3×** 提速 |
-| **独立小模型（Standalone AR）** | 用同词表小模型（如 Qwen-0.5B 搭 Qwen-72B）独立起草 | 需额外显存与独立 KV Cache | 通用但维护成本偏高，正逐步被 EAGLE / MTP 替代 |
+| **N-gram / Suffix 匹配** | **零额外模型参数！** 直接从当前 Prompt 和已生成历史里检索重复出现的连续 N 个词元（N-gram）片段作为草稿 | **0 字节额外权重**，耗时微秒级 | 代码补全、文档改写、RAG 摘录等高重复场景轻松 **2×~3×** 提速 |
+| **独立小模型（Standalone AR）** | 用同词表独立自回归（AR）小模型（如 Qwen-0.5B 搭 Qwen-72B）起草 | 需额外显存与独立 KV Cache | 通用但维护成本偏高，正逐步被 EAGLE / MTP 替代 |
 
 #### 两个硬核源码级工程细节与运维提示
 1. **全 GPU Triton N-gram 扫描**：在当前重构后的 GPU Runner（`vllm/v1/worker/gpu/spec_decode/ngram/speculator.py`）中，vLLM 摒弃了早期 CPU 侧匹配，直接用 **Triton GPU 内核**在显存里并行扫描整条历史序列，巧妙地把 `(匹配长度 n, 匹配位置 pos)` 编码成一个 64 位整数 `cand = n × (L + 1) + pos + 1`，用一次 GPU 归约 `tl.max` 就在几微秒内找出“最长且最靠右”的最佳草稿匹配！
-2. **超大词表验证防 OOM 保护**：现代模型词表越来越大（如 Qwen/Llama-3 超过 128K~152K）。在 64 并发验证 `K = 5`（6 位置）时，FP32 Logits 约占 `64 × 6 × 152K × 4 B ≈ 233 MB`；而一旦并发飙到 **512+** 且叠加多份采样中间缓冲，FP32 Logits 瞬间就会膨胀至数 GB 触发 OOM！因此 `rejection_sampler.py` 内置了 **`MAX_CHUNK_BYTES = 1 GB`** 的自动分块验证机制（`_iter_request_chunks`），按请求边界切分批验证，既保住显存红线，又不拆散单条请求的采样一致性。
+2. **超大词表验证防 OOM 保护**：现代模型词表越来越大（如 Qwen/Llama-3 超过 128K~152K）。在 64 并发验证 `K = 5`（6 位置）时，FP32（32 位单精度浮点，每数值 4 字节）Logits 约占 `64 × 6 × 152K × 4 B ≈ 233 MB`；而一旦并发飙到 **512+** 且叠加多份采样中间缓冲，FP32 Logits 瞬间就会膨胀至数 GB 触发 OOM！因此 `rejection_sampler.py` 内置了 **`MAX_CHUNK_BYTES = 1 GB`** 的自动分块验证机制（`_iter_request_chunks`），按请求边界切分批验证，既保住显存红线，又不拆散单条请求的采样一致性。
 3. **快速上线与选 `K` 建议**：通过 `--speculative-config '{"method":"eagle3","model":"...","num_speculative_tokens":3}'` 即可启用；线上用 Prometheus 指标 `vllm:spec_decode_num_accepted_tokens_per_pos` 监控各位置接受率，`K` 通常选 **3~5**（过大反而增加起草耗时与拒绝浪费）。
 
 ### 九、核心权衡：低并发神器 vs 高并发累赘
@@ -1363,17 +1373,17 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 
 ## 一、多维分布式并行全景：把一个巨无霸拆到多张卡
 
-在 vLLM 底层（`vllm/distributed/parallel_state.py`），系统通过 **`GroupCoordinator`** 抽象维护着多套彼此正交的通信进程组（`tp_group`、`pp_group`、`dp_group`、`ep_group`、`etp_group`、`dcp_group`/`pcp_group`、`eplb_group`），让工程师像搭乐高一样按硬件拓扑和模型结构自由组合。
+在 vLLM 底层（`vllm/distributed/parallel_state.py`），系统通过 **`GroupCoordinator`** 抽象维护着多套彼此正交的通信进程组（`tp_group`、`pp_group`、`dp_group`、`ep_group`、`etp_group` 专家张量并行组、`dcp_group`/`pcp_group`、`eplb_group` 专家负载均衡组），让工程师像搭乐高一样按硬件拓扑和模型结构自由组合。
 
 先用一张总览表建立全局坐标：
 
 | 并行维度 | 全称与核心切分方式 | 主要通信原语 | 适用场景与核心权衡 |
 | :--- | :--- | :--- | :--- |
-| **TP** | 张量并行（Tensor Parallelism）：单层大矩阵按列/行切分 | 每层 **2 次 AllReduce**（强依赖机内 NVLink） | 单机 2/4/8 卡突破显存墙、**叠加显存带宽压低单请求延迟（TPOT）** |
+| **TP** | 张量并行（Tensor Parallelism）：单层大矩阵按列/行切分 | 每层 **2 次 AllReduce**（强依赖机内 NVLink，即 NVIDIA GPU 间专有超高速直连总线） | 单机 2/4/8 卡突破显存墙、**叠加显存带宽压低单请求延迟（TPOT）** |
 | **PP** | 流水线并行（Pipeline Parallelism）：按 Transformer 层数分段 | 点对点 **Send / Recv**（微批流水） | 跨机部署超大模型，通信量极小，但不降单请求延迟且有流水气泡 |
 | **DP** | 数据并行（Data Parallelism）：起多个独立副本分摊流量 | 独立（MoE 场景可与 EP 协同） | 扩展系统总吞吐最高效，**单卡装得下时优先 DP 而非 TP** |
 | **EP** | 专家并行（Expert Parallelism）：把 MoE 几十上百个专家分散到各卡 | **All-to-All**（按路由动态分发与回收 Token） | DeepSeek / Qwen-MoE 等超大 MoE 必备：保持单个专家权重完整、汇聚大 Batch 提升 GEMM 效率 |
-| **DCP / PCP** | 解码/预填充上下文并行（Context Parallelism）：按序列长度切分 KV | **DCP：TP 组内切分 KV + AllGather Q + LSE 合并**；PCP：跨卡合并 | 解决超长上下文（128K~1M）及 **MLA+TP 下 KV 冗余复制**问题 |
+| **DCP / PCP** | 解码/预填充上下文并行（Decode / Prefill Context Parallelism）：按序列长度切分 KV | **DCP：TP 组内切分 KV + AllGather（全收集）Q + LSE（对数求和指数）合并**；PCP：跨卡合并 | 解决超长上下文（128K~1M）及 **MLA+TP 下 KV 冗余复制**问题 |
 
 下面把最关键的四大并行机制拆开讲透。
 
@@ -1383,10 +1393,10 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 
 很多人知道 TP 是“把矩阵劈成几份放到多卡算”，却不清楚具体怎么劈才能既不破坏数学等价性、又把通信压到最少。
 
-vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + RowParallel）** 配对设计。拿 Transformer 里占权重最大的 FFN（多层感知机）举个直观例子：
+vLLM 沿用了经典的 **Megatron-LM**（NVIDIA 提出的大规模 Transformer 并行框架）**列切分 + 行切分（ColumnParallel + RowParallel）** 配对设计。拿 Transformer 里占权重最大的 FFN（多层感知机）举个直观例子：
 
 - **第一层线性投影（Up / Gate 投影）做列切分（ColumnParallelLinear）**：
-  把大权重矩阵 `W_1` 竖着劈成 4 份（`W_1a, W_1b, W_1c, W_1d`），每张卡都拿到完整的输入向量 `X`，各自独立算出输出向量的 1/4，接着直接做逐元素的激活函数（如 SiLU）——**全程零通信！**
+  把大权重矩阵 `W_1` 竖着劈成 4 份（`W_1a, W_1b, W_1c, W_1d`），每张卡都拿到完整的输入向量 `X`，各自独立算出输出向量的 1/4，接着直接做逐元素的激活函数（如 SiLU，平滑非线性激活函数）——**全程零通信！**
 - **第二层线性投影（Down 投影）做行切分（RowParallelLinear）**：
   把大权重矩阵 `W_2` 横着劈成 4 份，每张卡用自己手里那 1/4 的激活值乘以自己那 1/4 的 `W_2`，得到一个完整维度但只含部分求和结果的局部输出向量；
 - **只需 1 次 AllReduce 汇总**：4 张卡通过高速总线执行一次 **NCCL AllReduce（求和并广播）**，把 4 份局部结果相加，每张卡立刻拿到 100% 完整的最终输出，准备进入下一层！
@@ -1415,7 +1425,7 @@ vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + R
    Llama-3-70B 只有 **8 个 KV 头（`num_kv_heads = 8`）**。当你开 `TP = 4` 或 `TP = 8` 时，每张卡分到 2 个或 1 个 KV 头，显存完美均分；但如果你强行跨机开 `TP = 16`，KV 头已经没法再切分了，只能被迫把 1 个 KV 头复制到两张卡上，造成显存冗余！
 3. **TP vs DP 黄金法则（延迟 vs 吞吐）**：
    如果单张卡已经能完整装下模型并留出充足 KV Cache 空间（例如 8B 模型跑在 4×H100 上），**宁可跑 4 个独立实例（DP = 4），也千万不要盲目开 TP = 4！** 因为 TP 有通信税和同步等待，DP = 4 的系统总吞吐通常显著高于 TP = 4；只有当**单卡装不下模型**，或者业务对**单请求极端低延迟（TTFT / TPOT）**有硬性要求、愿意牺牲总吞吐来叠加 4 卡显存带宽时，才使用 TP。
-   （顺带一提：机内 NVLink/P2P 环境下，vLLM 针对小消息默认启用手写 **Custom AllReduce** 内核以压低延迟；若跨不支持 P2P 的 PCIe 拓扑出现异常，可通过 `--disable-custom-all-reduce` 回退到标准 NCCL。）
+   （顺带一提：机内 NVLink / P2P，即 GPU 间不经 CPU 内存直接互访的 Peer-to-Peer 环境下，vLLM 针对小消息默认启用手写 **Custom AllReduce** 内核以压低延迟；若跨不支持 P2P 的 PCIe 拓扑出现异常，可通过 `--disable-custom-all-reduce` 回退到标准 NCCL。）
 
 ---
 
@@ -1423,7 +1433,7 @@ vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + R
 
 ### 1. 流水线并行（PP）与多机启动方式
 
-当模型实在太大（比如 405B 权重在 BF16 下高达 810 GB），单机 8×80GB（640 GB）装不下，必须跨两台 8 卡机器（16 卡）部署时，最优组合通常是 **机内 TP = 8 + 跨机 PP = 2**（多机部署可通过 `--distributed-executor-backend ray` 或原生多节点 `mp` + `--nnodes` / `--node-rank` 启动）：
+当模型实在太大（比如 405B 权重在 BF16 下高达 810 GB），单机 8×80GB（640 GB）装不下，必须跨两台 8 卡机器（16 卡）部署时，最优组合通常是 **机内 TP = 8 + 跨机 PP = 2**（多机部署可通过 `--distributed-executor-backend ray` 借助 Ray 分布式框架，或原生多节点 `mp` + `--nnodes` / `--node-rank` 启动）：
 - 机器 A 负责第 1~63 层，机器 B 负责第 64~126 层；
 - 跨机之间每一步只需要用点对点 **Send / Recv** 发送一次隐藏层激活张量（体积仅几 MB），通信量比跨机 TP 小两个数量级！
 - 为了填满两台机器的流水线避免其中一台干等，vLLM V1 的 `EngineCore` 通过 `step_with_batch_queue` 维持 `max_concurrent_batches = pp_size` 个在途微批（Micro-batches），并由 `AsyncScheduler` 配合 **`decode_stagger = pp_size`** 让同一请求的相邻两次 Decode 交错 `pp_size` 步，最大化隐藏跨机传输延迟。
@@ -1455,12 +1465,12 @@ vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + R
 在工程落地上，vLLM V1 的 DP+EP 还有四项关键机制：
 - **自动推导并行度**：开启 `--enable-expert-parallel` 后，系统自动按 `ep_size = tp_size × dp_size` 组建 `ep_group`，无需单独传 EP 大小；
 - **锁步波次（Lockstep Waves）**：所有 DP 副本在 MoE 层必须同步执行 All-to-All，由 DP Coordinator 协调步调，即使某张卡暂时空闲也会跑一个轻量 Dummy Batch 配合同步；
-- **高性能 All-to-All 后端与双批重叠**：通过 `VLLM_ALL2ALL_BACKEND` 可选用 DeepEP（高吞吐/低延迟双模式）或 pplx 等定制通信内核，并可配合 `--enable-dbo`（Dual-Batch Overlap）把 All-to-All 通信与计算藏在同一时间窗口内；
-- **动态专家负载均衡（`--enable-eplb`）**：通过 `eplb_group` 定期统计各专家热度，利用冗余专家副本动态重排映射，削平热门专家导致的单卡长尾毛刺。
+- **高性能 All-to-All 后端与双批重叠**：通过 `VLLM_ALL2ALL_BACKEND` 可选用 DeepEP（DeepSeek 开源的 MoE 高性能通信库，支持高吞吐/低延迟双模式）或 pplx（Perplexity 开源的低延迟 MoE 通信内核）等定制后端，并可配合 `--enable-dbo`（Dual-Batch Overlap，双批重叠）把 All-to-All 通信与计算藏在同一时间窗口内；
+- **动态专家负载均衡（EPLB，Expert Parallelism Load Balancing，`--enable-eplb`）**：通过 `eplb_group` 定期统计各专家热度，利用冗余专家副本动态重排映射，削平热门专家导致的单卡长尾毛刺。
 
 ### 3. 上下文并行（DCP / PCP）
 
-在 vLLM V1 中，**DCP（Decode Context Parallelism，`--decode-context-parallel-size`）** 并非简单的 Ring Attention，而是在 **TP 进程组内部按序列长度切分 KV Cache**（要求 `dcp_size` 整除 `tp_size`）：Decode 时跨卡 AllGather Query 向量，各卡用自己那一段 KV 算局部注意力，再通过 Log-Sum-Exp（LSE）修正精确合并结果。
+在 vLLM V1 中，**DCP（Decode Context Parallelism，`--decode-context-parallel-size`）** 并非简单的 Ring Attention（各卡按环状拓扑轮流传递 KV 分片的经典长上下文并行算法），而是在 **TP 进程组内部按序列长度切分 KV Cache**（要求 `dcp_size` 整除 `tp_size`）：Decode 时跨卡 AllGather Query 向量，各卡用自己那一段 KV 算局部注意力，再通过 Log-Sum-Exp（LSE）修正精确合并结果。
 - 这不仅能分摊 128K~1M 超长上下文的单请求 KV 显存，更是**在纯 TP 部署 DeepSeek MLA 模型时避免 8 份 KV 冗余复制的重要替代方案**！
 
 ---
@@ -1501,7 +1511,7 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 我们来算一笔精确的网络账（单位统一按 1024 进制 GiB 与网络十进制 GB/s 换算）：
 - 一条 16K Token 的 Llama-3-70B 请求，KV Cache 总量为 `16,384 × 320 KB = 5.0 GiB（5.37 GB）`；
 - 如果走普通 **25 Gbps 以太网 TCP**（有效带宽 ~2.5 GB/s）：光传输就要 **~2.1 秒**！彻底不可用；
-- 如果走 **400 Gbps InfiniBand / RoCE RDMA**（有效 GPUDirect 带宽 ~45 GB/s）：
+- 如果走 **400 Gbps InfiniBand（超算级超低延迟高速网络）/ RoCE（RDMA over Converged Ethernet，基于以太网的 RDMA）**（有效 GPUDirect RDMA 带宽——即网卡绕过 CPU 直接读写 GPU 显存的零拷贝传输带宽——约 ~45 GB/s）：
   - 若共享 **单张 400G 网卡**：传输 5.37 GB 需约 **~119 ms**；
   - 若 P/D 均跑 4 卡 TP 且 **每张 GPU 配 1 张独立 400G 网卡**（每卡仅传自己那 1/4 分片即 1.25 GiB ≈ 1.34 GB）：并行传输耗时骤降至 **~30 ms**！而如果换用 DeepSeek-V3 MLA（16K KV 仅 ~1.1 GB），传输更是仅需十余毫秒！
 
@@ -1512,7 +1522,7 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 2. **逐层异步流水线搬运（Layerwise Pipeline）**：
    - `KVConnectorBase_V1` 还暴露了细粒度逐层钩子 **`save_kv_layer()`** 与 **`wait_for_layer_load(layer_name)`**——被 **LMCache（Layerwise 模式）** 与 **P2P-NCCL** 等连接器使用：算完第 `k` 层立刻异步写出、算第 `k` 层前只需等该层拉取就位，把传输彻底藏在层间计算阴影里。
 
-三大主流连接器定位一目了然：**NIXL** 专攻点对点 GPUDirect RDMA 零拷贝直传；**Mooncake** 主打以 KV 为中心的跨节点 DRAM/SSD 分布式缓存池；**LMCache** 主打 GPU→CPU→NVMe→远端的多级分级卸载与长文档复用。而外层网关（如 llm-d / Dynamo / vllm-router）通过订阅 vLLM 的 **`--kv-events-config`** 实时缓存事件流，即可实现全局感知的 **KV-Aware 路由**。
+三大主流连接器定位一目了然：**NIXL** 专攻点对点 GPUDirect RDMA 零拷贝直传；**Mooncake** 主打以 KV 为中心的跨节点 DRAM（主机内存）/ SSD（固态硬盘）分布式缓存池；**LMCache** 主打 GPU→CPU→NVMe（高速固态硬盘）→远端的多级分级卸载与长文档复用。而外层网关（如 llm-d / Dynamo / vllm-router）通过订阅 vLLM 的 **`--kv-events-config`** 实时缓存事件流，即可实现全局感知的 **KV-Aware 路由**。
 
 ### 4. PD 节点配比估算与适用边界（什么时候千万别上？）
 
@@ -1534,10 +1544,10 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 | :--- | :--- | :--- | :--- |
 | **前缀缓存** | 块级链式哈希 **APC**（单块 O(1)，易兼容混合架构与外部 KV 事件） | **RadixAttention 基数树** + LPM 最长前缀优先重排 | 块级 KV Cache Reuse |
 | **调度与运行时** | 统一 Token 追赶 + `AsyncScheduler` + ZMQ 多进程持久化 Batch | 多进程隔离 + Zero-Overhead Batch Scheduler | **默认 PyTorch 后端 (`PyExecutor`)** + 可选传统 C++ TRT 引擎 |
-| **结构化输出** | `StructuredOutputManager` 异步编译 XGrammar/Guidance + 并行算 Bitmask + 集成 `ReasoningParser` | 压缩 FSM + **Jump-Forward Decoding**（跳过固定 JSON 骨架）+ XGrammar | XGrammar 集成 |
+| **结构化输出** | `StructuredOutputManager` 异步编译 XGrammar/Guidance（语法约束引擎）+ 并行算 Bitmask（合法词位掩码）+ 集成 `ReasoningParser` | 压缩 FSM + **Jump-Forward Decoding**（跳过固定 JSON 骨架）+ XGrammar | XGrammar 集成 |
 | **图编译与算子** | `torch.compile` + **Piecewise & Full 双模 CUDA Graph** | `torch.compile` + 静态 Decode 与 Piecewise CUDA Graph + FlashInfer | PyTorch CUDA Graph + 可选传统 TRT 编译期整图融合 |
 | **分布式与 PD** | 正交 `GroupCoordinator`（TP/PP/DP/EP/CP）+ `KVConnector`（NIXL/Mooncake/LMCache） | 深度支持大规模 DeepSeek DP+EP 与 PD 分离，迭代激进 | 深度绑定 NVIDIA Dynamo / TensorRT 生态 |
-| **模型与硬件生态** | **行业事实标准**：Dense/MoE/VLM/Mamba 当日适配；NVIDIA/AMD/TPU/XPU/CPU | 聚焦顶流模型（DeepSeek/Llama/Qwen），已扩展至 NVIDIA/AMD/Ascend/Intel | 仅限 NVIDIA GPU，旗舰新卡（Hopper/Blackwell）极限压榨强 |
+| **模型与硬件生态** | **行业事实标准**：Dense/MoE/VLM/Mamba 当日适配；NVIDIA/AMD/TPU（Google 张量处理器）/XPU（Intel GPU）/CPU | 聚焦顶流模型（DeepSeek/Llama/Qwen），已扩展至 NVIDIA/AMD/Ascend（昇腾 NPU）/Intel | 仅限 NVIDIA GPU，旗舰新卡（Hopper/Blackwell）极限压榨强 |
 
 ### 实用选型决策树（三句话拍板）
 
@@ -1568,7 +1578,7 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 5. **用经典计算机系统思想降维打击新领域**
    PagedAttention 是虚拟内存分页，Chunked Prefill 是时间片轮转，投机解码是 CPU 分支预测，PD 分离是存算与读写分离。硬件在变，操作系统与体系结构的第一性原理从未过时。
 6. **把动态性隔离在局部，把静态性留给编译器和硬件**
-   Piecewise CUDA Graph 不强求把动态的 Attention 硬塞进静态图，而是精准切出边界——静态算子享受整段融合与零 Launch 开销，动态算子保持灵活。这与 JIT 编译器的热路径特化异曲同工。
+   Piecewise CUDA Graph 不强求把动态的 Attention 硬塞进静态图，而是精准切出边界——静态算子享受整段融合与零 Launch 开销，动态算子保持灵活。这与 JIT（Just-In-Time，即时编译）编译器的热路径特化异曲同工。
 
 原理和架构已经全部打通。最后一章，我们把书本合上、打开生产终端——用最硬核的**显存/吞吐定量估算公式、vLLM V1 核心 CLI 参数调优矩阵、Prometheus 故障排障手册和 Top 10 深度工程 FAQ**，帮你把今天学到的一切真正变成线上稳如泰山的战斗力！
 
@@ -1650,10 +1660,10 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 | `--max-num-seqs` | **动态决定**（H100 `vllm serve`: `1024`；中小卡 `256`；裸 Config `128`） | 控制最大并发运行数与 `InputBuffers` 大小；显存紧、防抢占风暴时适当调低 |
 | `--enable-prefix-caching` / `--block-size` | `True` / `16`（MLA 等可为 64） | 多轮、RAG、Agent 保持开启 APC；`block_size` 保持默认即可兼顾碎片、访存与缓存命中 |
 | `--enable-chunked-prefill` / `--long-prefill-token-threshold` | `True` / `0`（不限） | 大预算（8192）下可设 `--long-prefill-token-threshold 2048` 防单个超长 Prompt 饿死其他请求 |
-| `--kv-cache-dtype` / `--calculate-kv-scales` | `auto` / `False` | H100/Ada/Blackwell 强烈推荐 `fp8` 使 KV 翻倍；若模型未自带校准缩放因子，默认 scale=1.0，可开 `--calculate-kv-scales` 动态计算保精度 |
+| `--kv-cache-dtype` / `--calculate-kv-scales` | `auto` / `False` | H100 / Ada（L40S 等架构）/ Blackwell 强烈推荐 `fp8` 使 KV 翻倍；若模型未自带校准缩放因子，默认 scale=1.0，可开 `--calculate-kv-scales` 动态计算保精度 |
 | `-tp` / `-pp` / `-dp` / `--decode-context-parallel-size` | `1` / `1` / `1` / `1` | 硬约束为 `num_attention_heads % tp == 0`（`num_kv_heads` 需整除 `tp` 或被 `tp` 整除并复制）；纯 TP 跑 MLA 时可配 DCP 避免 KV 复制 |
 | `--enable-expert-parallel` / `--enable-eplb` | `False` / `False` | 超大 MoE 配合 `-dp` 开启 EP（自动按 `tp×dp` 推导），高负载下可开 `--enable-eplb` 动态均衡热门专家 |
-| `--quantization` | `None` | H100/H200 首选 `fp8`（W8A8 算力翻倍）；A100 等无 FP8 核心的卡可选 `awq`/`gptq`（W4A16 压低 Decode 搬运带宽） |
+| `--quantization` | `None` | H100/H200 首选 `fp8`（W8A8，即 8 位权重配 8 位激活，算力翻倍）；A100 等无 FP8 核心的卡可选 `awq`/`gptq`（W4A16，即 4 位整型权重配 16 位激活，压低 Decode 搬运带宽） |
 | `--speculative-config` | `None` | JSON 配置：如 `{"method":"eagle3","model":"...","num_speculative_tokens":3}` 或 `{"method":"ngram","num_speculative_tokens":4,"prompt_lookup_max":4}` |
 | `--compilation-config` / `--async-scheduling` | 默认 `FULL_AND_PIECEWISE` | 保持默认即可；显存极紧可缩减捕获档位；开启 `--async-scheduling` 可大幅压缩步间 GPU 气泡（上线前按版本核对与 PP/结构化输出的兼容性） |
 | `--kv-transfer-config` / `--reasoning-parser` | `None` / `None` | PD 分离用 `--kv-transfer-config` 挂 NIXL/Mooncake/LMCache；DeepSeek-R1 等思考模型用 `--reasoning-parser` 联动结构化输出 |
@@ -1699,7 +1709,7 @@ vLLM V1 原生暴露了丰富的 `/metrics` Prometheus 监控端点（源码位�
 | `vllm:num_requests_running` | 当前正在 GPU 上运行的并发数 | 结合 `kv_cache_usage_perc` 判断瓶颈在显存容量还是 `max_num_seqs` 上限 |
 | `vllm:num_requests_waiting` | 排队等待接入的请求数 | 持续积压说明集群算力或显存已过载，需扩容或限流 |
 | `vllm:num_preemptions_total` | 累计触发重算式抢占的次数（Counter） | **正常生产应接近 0！** 只要 `rate(...)` 持续跳涨，说明 KV 池严重超载 |
-| `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total` | APC 前缀缓存命中 / 查询 Token 累计值 | 用 PromQL `rate(vllm:prefix_cache_hits_total[5m]) / rate(vllm:prefix_cache_queries_total[5m])` 算实时命中率；多轮/Agent 低于 40% 必有异常 |
+| `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total` | APC 前缀缓存命中 / 查询 Token 累计值 | 用 PromQL（Prometheus 查询语言）`rate(vllm:prefix_cache_hits_total[5m]) / rate(vllm:prefix_cache_queries_total[5m])` 算实时命中率；多轮/Agent 低于 40% 必有异常 |
 | `vllm:kv_block_idle_before_evict_seconds` | 缓存块从归零到被驱逐的存活时间（需开启 `--kv-cache-metrics`） | 极短（如 < 5 秒）说明 KV 池太小，热前缀还没来得及被下一轮复用就被顶掉了 |
 | `vllm:spec_decode_num_accepted_tokens_per_pos` | 投机解码各草稿位置的累计接受数 | 监控平均接受率；若第 1 位置接受率跌破 40%，说明当前业务不适合开投机解码 |
 
@@ -1732,8 +1742,8 @@ vLLM V1 原生暴露了丰富的 `/metrics` Prometheus 监控端点（源码位�
 #### 故障 4：TP 多卡 NCCL AllReduce 抖动、吞吐远不及预期
 - **现象**：70B 模型跑在 4 卡或 8 卡 TP 上，单步 TPOT 比理论值慢 3× 以上，偶发几百毫秒卡顿。
 - **排查与根治**：
-  1. 运行 `nvidia-smi topo -m` 检查卡间互联拓扑：确认是否是 `NV#`（NVLink 直连）；注意 `PIX`（同一 PCIe 交换机下通常支持 P2P）尚可，但如果显示 `PHB`（经过 CPU Host Bridge）或 `SYS`（跨 CPU Socket 走 QPI/UPI），TP 通信性能必然崩盘——务必将 TP 组绑定在同一 NUMA / NVLink 域内；
-  2. 检查容器启动参数是否缺少 `--ipc=host` 或 `/dev/shm` 过小（过小通常直接引发 NCCL 报错崩溃，可用 `NCCL_DEBUG=INFO` 定位）；
+  1. 运行 `nvidia-smi topo -m` 检查卡间互联拓扑：确认是否是 `NV#`（NVLink 直连）；注意 `PIX`（同一 PCIe 交换机下，通常支持 P2P）尚可，但如果显示 `PHB`（经过 CPU 主机桥 Host Bridge）或 `SYS`（跨 CPU 插槽 Socket 走慢速 QPI/UPI 处理器互联总线），TP 通信性能必然崩盘——务必将 TP 组绑定在同一 NUMA（非统一内存访问，即单个 CPU 直连的本地硬件域）/ NVLink 域内；
+  2. 检查容器启动参数是否缺少 `--ipc=host` 或 `/dev/shm`（Linux 共享内存文件系统，NCCL 与多进程 SHM 队列的默认挂载点，容器默认仅 64 MB 极易撑爆）过小（过小通常直接引发 NCCL 报错崩溃，可用 `NCCL_DEBUG=INFO` 定位）；
   3. 检查是否有其他进程争抢 PCIe/NVLink 带宽或 CPU 绑核冲突。
 
 #### 故障 5：P99 TTFT / ITL 偶发毛刺（均值很好看，长尾很难看）
@@ -1758,7 +1768,7 @@ vLLM V1 原生暴露了丰富的 `/metrics` Prometheus 监控端点（源码位�
 - 按精确算账，4×H100 上全量重算 8K 上下文 70B 模型需 ~1.15 PFLOP（峰值 ~290 ms，实测 400~600 ms），反而慢于 PCIe Gen5 单程换出 640 MB（~13~25 ms）。但砍掉 Swap 彻底消除了 `swapped` 队列、CPU 块池与异步拷贝状态机，极大简化了 V1 调度器；且在健康集群中抢占极少发生，即便偶发，被逆序释放的物理块大多仍留在 APC 缓存里，恢复时可直接命中前缀、只重算末尾一小段！
 
 ### Q3：开启 FP8 KV Cache 会让模型变笨吗？精度与吞吐怎么权衡？
-**结论**：在绝大多数对话、总结、RAG 与代码任务中，**FP8（尤其是 `fp8_e4m3` 配合校准后的缩放因子）几乎无感知精度损失**，却能直接换来 **KV 显存容量翻倍（并发翻倍）+ Decode 读 KV 显存带宽减半**，性价比极高。
+**结论**：在绝大多数对话、总结、RAG 与代码任务中，**FP8（尤其是 `fp8_e4m3`，即 4 位指数 + 3 位尾数的高精度 8 位浮点格式，配合校准后的缩放因子）几乎无感知精度损失**，却能直接换来 **KV 显存容量翻倍（并发翻倍）+ Decode 读 KV 显存带宽减半**，性价比极高。
 - 实操坑点：如果模型权重里**没有自带校准好的 KV scale**，vLLM 默认会使用 `scale = 1.0`（可能导致动态范围大的模型轻微掉点），建议加上 **`--calculate-kv-scales`** 动态计算缩放因子或先做离线校准；若极少数敏感层仍有波动，还可通过 `kv_cache_dtype_skip_layers` 跳过敏感层仅量化其余层。
 
 ### Q4：为什么 DeepSeek-V3 这样的 MoE 模型要用 EP + DP Attention，而不是纯 TP？

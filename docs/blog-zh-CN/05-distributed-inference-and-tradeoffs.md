@@ -8,17 +8,17 @@
 
 ## 一、多维分布式并行全景：把一个巨无霸拆到多张卡
 
-在 vLLM 底层（`vllm/distributed/parallel_state.py`），系统通过 **`GroupCoordinator`** 抽象维护着多套彼此正交的通信进程组（`tp_group`、`pp_group`、`dp_group`、`ep_group`、`etp_group`、`dcp_group`/`pcp_group`、`eplb_group`），让工程师像搭乐高一样按硬件拓扑和模型结构自由组合。
+在 vLLM 底层（`vllm/distributed/parallel_state.py`），系统通过 **`GroupCoordinator`** 抽象维护着多套彼此正交的通信进程组（`tp_group`、`pp_group`、`dp_group`、`ep_group`、`etp_group` 专家张量并行组、`dcp_group`/`pcp_group`、`eplb_group` 专家负载均衡组），让工程师像搭乐高一样按硬件拓扑和模型结构自由组合。
 
 先用一张总览表建立全局坐标：
 
 | 并行维度 | 全称与核心切分方式 | 主要通信原语 | 适用场景与核心权衡 |
 | :--- | :--- | :--- | :--- |
-| **TP** | 张量并行（Tensor Parallelism）：单层大矩阵按列/行切分 | 每层 **2 次 AllReduce**（强依赖机内 NVLink） | 单机 2/4/8 卡突破显存墙、**叠加显存带宽压低单请求延迟（TPOT）** |
+| **TP** | 张量并行（Tensor Parallelism）：单层大矩阵按列/行切分 | 每层 **2 次 AllReduce**（强依赖机内 NVLink，即 NVIDIA GPU 间专有超高速直连总线） | 单机 2/4/8 卡突破显存墙、**叠加显存带宽压低单请求延迟（TPOT）** |
 | **PP** | 流水线并行（Pipeline Parallelism）：按 Transformer 层数分段 | 点对点 **Send / Recv**（微批流水） | 跨机部署超大模型，通信量极小，但不降单请求延迟且有流水气泡 |
 | **DP** | 数据并行（Data Parallelism）：起多个独立副本分摊流量 | 独立（MoE 场景可与 EP 协同） | 扩展系统总吞吐最高效，**单卡装得下时优先 DP 而非 TP** |
 | **EP** | 专家并行（Expert Parallelism）：把 MoE 几十上百个专家分散到各卡 | **All-to-All**（按路由动态分发与回收 Token） | DeepSeek / Qwen-MoE 等超大 MoE 必备：保持单个专家权重完整、汇聚大 Batch 提升 GEMM 效率 |
-| **DCP / PCP** | 解码/预填充上下文并行（Context Parallelism）：按序列长度切分 KV | **DCP：TP 组内切分 KV + AllGather Q + LSE 合并**；PCP：跨卡合并 | 解决超长上下文（128K~1M）及 **MLA+TP 下 KV 冗余复制**问题 |
+| **DCP / PCP** | 解码/预填充上下文并行（Decode / Prefill Context Parallelism）：按序列长度切分 KV | **DCP：TP 组内切分 KV + AllGather（全收集）Q + LSE（对数求和指数）合并**；PCP：跨卡合并 | 解决超长上下文（128K~1M）及 **MLA+TP 下 KV 冗余复制**问题 |
 
 下面把最关键的四大并行机制拆开讲透。
 
@@ -28,10 +28,10 @@
 
 很多人知道 TP 是“把矩阵劈成几份放到多卡算”，却不清楚具体怎么劈才能既不破坏数学等价性、又把通信压到最少。
 
-vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + RowParallel）** 配对设计。拿 Transformer 里占权重最大的 FFN（多层感知机）举个直观例子：
+vLLM 沿用了经典的 **Megatron-LM**（NVIDIA 提出的大规模 Transformer 并行框架）**列切分 + 行切分（ColumnParallel + RowParallel）** 配对设计。拿 Transformer 里占权重最大的 FFN（多层感知机）举个直观例子：
 
 - **第一层线性投影（Up / Gate 投影）做列切分（ColumnParallelLinear）**：
-  把大权重矩阵 `W_1` 竖着劈成 4 份（`W_1a, W_1b, W_1c, W_1d`），每张卡都拿到完整的输入向量 `X`，各自独立算出输出向量的 1/4，接着直接做逐元素的激活函数（如 SiLU）——**全程零通信！**
+  把大权重矩阵 `W_1` 竖着劈成 4 份（`W_1a, W_1b, W_1c, W_1d`），每张卡都拿到完整的输入向量 `X`，各自独立算出输出向量的 1/4，接着直接做逐元素的激活函数（如 SiLU，平滑非线性激活函数）——**全程零通信！**
 - **第二层线性投影（Down 投影）做行切分（RowParallelLinear）**：
   把大权重矩阵 `W_2` 横着劈成 4 份，每张卡用自己手里那 1/4 的激活值乘以自己那 1/4 的 `W_2`，得到一个完整维度但只含部分求和结果的局部输出向量；
 - **只需 1 次 AllReduce 汇总**：4 张卡通过高速总线执行一次 **NCCL AllReduce（求和并广播）**，把 4 份局部结果相加，每张卡立刻拿到 100% 完整的最终输出，准备进入下一层！
@@ -60,7 +60,7 @@ vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + R
    Llama-3-70B 只有 **8 个 KV 头（`num_kv_heads = 8`）**。当你开 `TP = 4` 或 `TP = 8` 时，每张卡分到 2 个或 1 个 KV 头，显存完美均分；但如果你强行跨机开 `TP = 16`，KV 头已经没法再切分了，只能被迫把 1 个 KV 头复制到两张卡上，造成显存冗余！
 3. **TP vs DP 黄金法则（延迟 vs 吞吐）**：
    如果单张卡已经能完整装下模型并留出充足 KV Cache 空间（例如 8B 模型跑在 4×H100 上），**宁可跑 4 个独立实例（DP = 4），也千万不要盲目开 TP = 4！** 因为 TP 有通信税和同步等待，DP = 4 的系统总吞吐通常显著高于 TP = 4；只有当**单卡装不下模型**，或者业务对**单请求极端低延迟（TTFT / TPOT）**有硬性要求、愿意牺牲总吞吐来叠加 4 卡显存带宽时，才使用 TP。
-   （顺带一提：机内 NVLink/P2P 环境下，vLLM 针对小消息默认启用手写 **Custom AllReduce** 内核以压低延迟；若跨不支持 P2P 的 PCIe 拓扑出现异常，可通过 `--disable-custom-all-reduce` 回退到标准 NCCL。）
+   （顺带一提：机内 NVLink / P2P，即 GPU 间不经 CPU 内存直接互访的 Peer-to-Peer 环境下，vLLM 针对小消息默认启用手写 **Custom AllReduce** 内核以压低延迟；若跨不支持 P2P 的 PCIe 拓扑出现异常，可通过 `--disable-custom-all-reduce` 回退到标准 NCCL。）
 
 ---
 
@@ -68,7 +68,7 @@ vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + R
 
 ### 1. 流水线并行（PP）与多机启动方式
 
-当模型实在太大（比如 405B 权重在 BF16 下高达 810 GB），单机 8×80GB（640 GB）装不下，必须跨两台 8 卡机器（16 卡）部署时，最优组合通常是 **机内 TP = 8 + 跨机 PP = 2**（多机部署可通过 `--distributed-executor-backend ray` 或原生多节点 `mp` + `--nnodes` / `--node-rank` 启动）：
+当模型实在太大（比如 405B 权重在 BF16 下高达 810 GB），单机 8×80GB（640 GB）装不下，必须跨两台 8 卡机器（16 卡）部署时，最优组合通常是 **机内 TP = 8 + 跨机 PP = 2**（多机部署可通过 `--distributed-executor-backend ray` 借助 Ray 分布式框架，或原生多节点 `mp` + `--nnodes` / `--node-rank` 启动）：
 - 机器 A 负责第 1~63 层，机器 B 负责第 64~126 层；
 - 跨机之间每一步只需要用点对点 **Send / Recv** 发送一次隐藏层激活张量（体积仅几 MB），通信量比跨机 TP 小两个数量级！
 - 为了填满两台机器的流水线避免其中一台干等，vLLM V1 的 `EngineCore` 通过 `step_with_batch_queue` 维持 `max_concurrent_batches = pp_size` 个在途微批（Micro-batches），并由 `AsyncScheduler` 配合 **`decode_stagger = pp_size`** 让同一请求的相邻两次 Decode 交错 `pp_size` 步，最大化隐藏跨机传输延迟。
@@ -100,12 +100,12 @@ vLLM 沿用了经典的 **Megatron-LM 列切分 + 行切分（ColumnParallel + R
 在工程落地上，vLLM V1 的 DP+EP 还有四项关键机制：
 - **自动推导并行度**：开启 `--enable-expert-parallel` 后，系统自动按 `ep_size = tp_size × dp_size` 组建 `ep_group`，无需单独传 EP 大小；
 - **锁步波次（Lockstep Waves）**：所有 DP 副本在 MoE 层必须同步执行 All-to-All，由 DP Coordinator 协调步调，即使某张卡暂时空闲也会跑一个轻量 Dummy Batch 配合同步；
-- **高性能 All-to-All 后端与双批重叠**：通过 `VLLM_ALL2ALL_BACKEND` 可选用 DeepEP（高吞吐/低延迟双模式）或 pplx 等定制通信内核，并可配合 `--enable-dbo`（Dual-Batch Overlap）把 All-to-All 通信与计算藏在同一时间窗口内；
-- **动态专家负载均衡（`--enable-eplb`）**：通过 `eplb_group` 定期统计各专家热度，利用冗余专家副本动态重排映射，削平热门专家导致的单卡长尾毛刺。
+- **高性能 All-to-All 后端与双批重叠**：通过 `VLLM_ALL2ALL_BACKEND` 可选用 DeepEP（DeepSeek 开源的 MoE 高性能通信库，支持高吞吐/低延迟双模式）或 pplx（Perplexity 开源的低延迟 MoE 通信内核）等定制后端，并可配合 `--enable-dbo`（Dual-Batch Overlap，双批重叠）把 All-to-All 通信与计算藏在同一时间窗口内；
+- **动态专家负载均衡（EPLB，Expert Parallelism Load Balancing，`--enable-eplb`）**：通过 `eplb_group` 定期统计各专家热度，利用冗余专家副本动态重排映射，削平热门专家导致的单卡长尾毛刺。
 
 ### 3. 上下文并行（DCP / PCP）
 
-在 vLLM V1 中，**DCP（Decode Context Parallelism，`--decode-context-parallel-size`）** 并非简单的 Ring Attention，而是在 **TP 进程组内部按序列长度切分 KV Cache**（要求 `dcp_size` 整除 `tp_size`）：Decode 时跨卡 AllGather Query 向量，各卡用自己那一段 KV 算局部注意力，再通过 Log-Sum-Exp（LSE）修正精确合并结果。
+在 vLLM V1 中，**DCP（Decode Context Parallelism，`--decode-context-parallel-size`）** 并非简单的 Ring Attention（各卡按环状拓扑轮流传递 KV 分片的经典长上下文并行算法），而是在 **TP 进程组内部按序列长度切分 KV Cache**（要求 `dcp_size` 整除 `tp_size`）：Decode 时跨卡 AllGather Query 向量，各卡用自己那一段 KV 算局部注意力，再通过 Log-Sum-Exp（LSE）修正精确合并结果。
 - 这不仅能分摊 128K~1M 超长上下文的单请求 KV 显存，更是**在纯 TP 部署 DeepSeek MLA 模型时避免 8 份 KV 冗余复制的重要替代方案**！
 
 ---
@@ -146,7 +146,7 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 我们来算一笔精确的网络账（单位统一按 1024 进制 GiB 与网络十进制 GB/s 换算）：
 - 一条 16K Token 的 Llama-3-70B 请求，KV Cache 总量为 `16,384 × 320 KB = 5.0 GiB（5.37 GB）`；
 - 如果走普通 **25 Gbps 以太网 TCP**（有效带宽 ~2.5 GB/s）：光传输就要 **~2.1 秒**！彻底不可用；
-- 如果走 **400 Gbps InfiniBand / RoCE RDMA**（有效 GPUDirect 带宽 ~45 GB/s）：
+- 如果走 **400 Gbps InfiniBand（超算级超低延迟高速网络）/ RoCE（RDMA over Converged Ethernet，基于以太网的 RDMA）**（有效 GPUDirect RDMA 带宽——即网卡绕过 CPU 直接读写 GPU 显存的零拷贝传输带宽——约 ~45 GB/s）：
   - 若共享 **单张 400G 网卡**：传输 5.37 GB 需约 **~119 ms**；
   - 若 P/D 均跑 4 卡 TP 且 **每张 GPU 配 1 张独立 400G 网卡**（每卡仅传自己那 1/4 分片即 1.25 GiB ≈ 1.34 GB）：并行传输耗时骤降至 **~30 ms**！而如果换用 DeepSeek-V3 MLA（16K KV 仅 ~1.1 GB），传输更是仅需十余毫秒！
 
@@ -157,7 +157,7 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 2. **逐层异步流水线搬运（Layerwise Pipeline）**：
    - `KVConnectorBase_V1` 还暴露了细粒度逐层钩子 **`save_kv_layer()`** 与 **`wait_for_layer_load(layer_name)`**——被 **LMCache（Layerwise 模式）** 与 **P2P-NCCL** 等连接器使用：算完第 `k` 层立刻异步写出、算第 `k` 层前只需等该层拉取就位，把传输彻底藏在层间计算阴影里。
 
-三大主流连接器定位一目了然：**NIXL** 专攻点对点 GPUDirect RDMA 零拷贝直传；**Mooncake** 主打以 KV 为中心的跨节点 DRAM/SSD 分布式缓存池；**LMCache** 主打 GPU→CPU→NVMe→远端的多级分级卸载与长文档复用。而外层网关（如 llm-d / Dynamo / vllm-router）通过订阅 vLLM 的 **`--kv-events-config`** 实时缓存事件流，即可实现全局感知的 **KV-Aware 路由**。
+三大主流连接器定位一目了然：**NIXL** 专攻点对点 GPUDirect RDMA 零拷贝直传；**Mooncake** 主打以 KV 为中心的跨节点 DRAM（主机内存）/ SSD（固态硬盘）分布式缓存池；**LMCache** 主打 GPU→CPU→NVMe（高速固态硬盘）→远端的多级分级卸载与长文档复用。而外层网关（如 llm-d / Dynamo / vllm-router）通过订阅 vLLM 的 **`--kv-events-config`** 实时缓存事件流，即可实现全局感知的 **KV-Aware 路由**。
 
 ### 4. PD 节点配比估算与适用边界（什么时候千万别上？）
 
@@ -179,10 +179,10 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 | :--- | :--- | :--- | :--- |
 | **前缀缓存** | 块级链式哈希 **APC**（单块 O(1)，易兼容混合架构与外部 KV 事件） | **RadixAttention 基数树** + LPM 最长前缀优先重排 | 块级 KV Cache Reuse |
 | **调度与运行时** | 统一 Token 追赶 + `AsyncScheduler` + ZMQ 多进程持久化 Batch | 多进程隔离 + Zero-Overhead Batch Scheduler | **默认 PyTorch 后端 (`PyExecutor`)** + 可选传统 C++ TRT 引擎 |
-| **结构化输出** | `StructuredOutputManager` 异步编译 XGrammar/Guidance + 并行算 Bitmask + 集成 `ReasoningParser` | 压缩 FSM + **Jump-Forward Decoding**（跳过固定 JSON 骨架）+ XGrammar | XGrammar 集成 |
+| **结构化输出** | `StructuredOutputManager` 异步编译 XGrammar/Guidance（语法约束引擎）+ 并行算 Bitmask（合法词位掩码）+ 集成 `ReasoningParser` | 压缩 FSM + **Jump-Forward Decoding**（跳过固定 JSON 骨架）+ XGrammar | XGrammar 集成 |
 | **图编译与算子** | `torch.compile` + **Piecewise & Full 双模 CUDA Graph** | `torch.compile` + 静态 Decode 与 Piecewise CUDA Graph + FlashInfer | PyTorch CUDA Graph + 可选传统 TRT 编译期整图融合 |
 | **分布式与 PD** | 正交 `GroupCoordinator`（TP/PP/DP/EP/CP）+ `KVConnector`（NIXL/Mooncake/LMCache） | 深度支持大规模 DeepSeek DP+EP 与 PD 分离，迭代激进 | 深度绑定 NVIDIA Dynamo / TensorRT 生态 |
-| **模型与硬件生态** | **行业事实标准**：Dense/MoE/VLM/Mamba 当日适配；NVIDIA/AMD/TPU/XPU/CPU | 聚焦顶流模型（DeepSeek/Llama/Qwen），已扩展至 NVIDIA/AMD/Ascend/Intel | 仅限 NVIDIA GPU，旗舰新卡（Hopper/Blackwell）极限压榨强 |
+| **模型与硬件生态** | **行业事实标准**：Dense/MoE/VLM/Mamba 当日适配；NVIDIA/AMD/TPU（Google 张量处理器）/XPU（Intel GPU）/CPU | 聚焦顶流模型（DeepSeek/Llama/Qwen），已扩展至 NVIDIA/AMD/Ascend（昇腾 NPU）/Intel | 仅限 NVIDIA GPU，旗舰新卡（Hopper/Blackwell）极限压榨强 |
 
 ### 实用选型决策树（三句话拍板）
 
@@ -213,6 +213,6 @@ PD 分离成败的唯一生死线在于：**把几 GB 的 KV Cache 从 P 节点�
 5. **用经典计算机系统思想降维打击新领域**
    PagedAttention 是虚拟内存分页，Chunked Prefill 是时间片轮转，投机解码是 CPU 分支预测，PD 分离是存算与读写分离。硬件在变，操作系统与体系结构的第一性原理从未过时。
 6. **把动态性隔离在局部，把静态性留给编译器和硬件**
-   Piecewise CUDA Graph 不强求把动态的 Attention 硬塞进静态图，而是精准切出边界——静态算子享受整段融合与零 Launch 开销，动态算子保持灵活。这与 JIT 编译器的热路径特化异曲同工。
+   Piecewise CUDA Graph 不强求把动态的 Attention 硬塞进静态图，而是精准切出边界——静态算子享受整段融合与零 Launch 开销，动态算子保持灵活。这与 JIT（Just-In-Time，即时编译）编译器的热路径特化异曲同工。
 
 原理和架构已经全部打通。最后一章，我们把书本合上、打开生产终端——用最硬核的**显存/吞吐定量估算公式、vLLM V1 核心 CLI 参数调优矩阵、Prometheus 故障排障手册和 Top 10 深度工程 FAQ**，帮你把今天学到的一切真正变成线上稳如泰山的战斗力！

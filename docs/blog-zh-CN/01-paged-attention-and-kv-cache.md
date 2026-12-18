@@ -85,12 +85,12 @@ vLLM 在服务初始化阶段会执行一次精准的**显存摸底探测（Prof
 1. 先把完整的模型权重加载到 GPU 显存中。
 2. 构造一个达到最大单步 Token 预算（`max_num_batched_tokens`）和最大序列数（`max_num_seqs`）的虚拟最坏负载（Dummy Run），空跑一次前向传播，精确测出模型中间激活值（Activations）与临时工作空间在峰值时的显存占用。
 3. 计算可用于 KV Cache 的总预算显存（注意 `gpu_memory_utilization` 是按**整张 GPU 总显存**计算的，因此同卡运行的其他进程显存也会计入消耗；如需精细覆写也可直接指定 `--kv-cache-memory-bytes`）：
-   `可用 KV 显存 = GPU 总显存 × gpu_memory_utilization（默认 0.9） - 模型权重 - 峰值激活 - CUDA Graph 捕获/NCCL 缓冲与非 PyTorch 显存`
-4. 计算单个物理块在**所有层合计**占用的字节数（FlashAttention 后端中每一层各有一张独立 KV 张量，形状为 `[2, num_gpu_blocks, block_size, num_kv_heads, head_size]`，故单块总字节必须乘以总层数 `L`）：
+   `可用 KV 显存 = GPU 总显存 × gpu_memory_utilization（默认 0.9） - 模型权重 - 峰值激活 - CUDA Graph 捕获 / NCCL（NVIDIA 多卡集合通信库）缓冲与非 PyTorch 显存`
+4. 计算单个物理块在**所有层合计**占用的字节数（FlashAttention——利用片上高速 SRAM 分块计算、大幅减少 HBM 读写的高性能注意力内核——后端中每一层各有一张独立 KV 张量，形状为 `[2, num_gpu_blocks, block_size, num_kv_heads, head_size]`，故单块总字节必须乘以总层数 `L`）：
    `单块全层字节数 = block_size × 单 Token 全层 KV 字节数`
-5. 两者相除取整，即得到 `num_gpu_blocks`，随后一次性 `torch.empty(...)` 预分配所有层的物理 KV 张量，运行期间**永不再做 KV 显存的动态 `cudaMalloc`**！
+5. 两者相除取整，即得到 `num_gpu_blocks`，随后一次性 `torch.empty(...)` 预分配所有层的物理 KV 张量，运行期间**永不再做 KV 显存的动态 `cudaMalloc`（CUDA 底层动态显存分配）**！
 
-在单层 GPU 物理显存中，标准 FlashAttention 后端采用的 KV 张量布局通常为 **NHD 格式**：
+在单层 GPU 物理显存中，标准 FlashAttention 后端采用的 KV 张量布局通常为 **NHD 格式**（维度顺序按块内 Token 数 `N` × KV 头数 `H` × 单头维度 `D` 排布）：
 - `kv_cache[0]`（Key）与 `kv_cache[1]`（Value）形状均为 `[num_gpu_blocks, block_size, num_kv_heads, head_size]`。
 
 为了把任意一个新算出来的 Token 的 K、V 快速写进对应的物理块槽位，vLLM 为每个待计算 Token 生成一个一维整数索引 **`slot_mapping[token_idx]`**：
@@ -106,7 +106,7 @@ vLLM 在服务初始化阶段会执行一次精准的**显存摸底探测（Prof
 
 ### 3. 从 V0 写时复制（CoW）到 V1“子请求扇出 + APC 满块共享”的演进
 
-在并行采样（如设置 `n = 4`，让模型对同一个 Prompt 并行生成 4 个候选答案，或束搜索 Beam Search）场景下，如何让多个分支共享 Prompt 的 KV Cache？vLLM V0 与 V1 走出了两代截然不同的工程演进：
+在并行采样（如设置 `n = 4`，让模型对同一个 Prompt 并行生成 4 个候选答案，或束搜索 Beam Search，即每步保留得分最高的若干条候选序列继续扩展）场景下，如何让多个分支共享 Prompt 的 KV Cache？vLLM V0 与 V1 走出了两代截然不同的工程演进：
 
 - **vLLM V0（历史做法：页表级写时复制 CoW）**：在 V0 中，多个子序列直接共享包括最后一个“未写满的半块”在内的全部 Prompt 物理块；当第 1 步 Decode 各分支吐出不同字时，再检查 `ref_cnt > 1` 触发 GPU 块拷贝（Copy-on-Write）。这带来了复杂的块级写时复制状态机和内核拷贝调用。
 - **vLLM V1（现行做法：极简的“前端扇出 + APC 共享满块”）**：**vLLM V1 彻底移除了 `BlockPool` 中的 Copy-on-Write！** 当用户请求 `n = 4` 并行采样时，前端进程（`ParentRequest`）直接将其拆成 4 条独立的子请求送入 `EngineCore`（Beam Search 同样在前端编排）。这 4 条子请求如何共享显存？
@@ -155,8 +155,8 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 1. **分配 `get_new_blocks(n)`**：总是从双向链表**左端（队头）**批量弹出 `n` 个块。如果弹出的块刚好带着旧的 `block_hash`（说明无哈希块已经用完了，不得不淘汰最老的缓存块），先把它从 APC 哈希表 `BlockHashToBlockMap` 中驱逐并清空旧哈希，再把 `ref_cnt` 置为 1。
 2. **缓存命中复活 `touch(blocks)`**：当新请求通过链式哈希在 `BlockHashToBlockMap` 中命中了某个物理块时，如果该块当前的 `ref_cnt == 0`（说明它正躺在空闲链表里等待淘汰），利用侵入式指针 **O(1)** 将它从链表中间直接 `remove()` 救回，并将 `ref_cnt += 1`。
 3. **释放 `free_blocks(blocks)`**：`KVCacheManager.free()` 会按**逆序（从序列尾部到头部）**传入待释放块，先将 `ref_cnt -= 1`，当 `ref_cnt` 归零时：
-   - 如果该块没有哈希（比如请求最后未写满的半块，或未开启缓存），用 `prepend_n` **插到队头**——保证下一次分配立刻优先复用它（LIFO），既提升局部性，又保护后面的缓存块不被驱逐；
-   - 如果该块带有有效的 `block_hash`，用 `append_n` **插到队尾**——天然形成严格的 **LRU（最近最少使用）淘汰队列**；且因为是逆序释放，**同一条请求里最不易被别人共享的尾部块会先入队、先被淘汰，公共前缀头部块留得最久！**
+   - 如果该块没有哈希（比如请求最后未写满的半块，或未开启缓存），用 `prepend_n` **插到队头**——保证下一次分配立刻优先复用它（LIFO，Last In First Out，后进先出），既提升局部性，又保护后面的缓存块不被驱逐；
+   - 如果该块带有有效的 `block_hash`，用 `append_n` **插到队尾**——天然形成严格的 **LRU（Least Recently Used，最近最少使用）淘汰队列**；且因为是逆序释放，**同一条请求里最不易被别人共享的尾部块会先入队、先被淘汰，公共前缀头部块留得最久！**
 4. **越过 `null_block`**：遇到 `block.is_null == True` 的占位块直接跳过，不做任何计数修改。
 
 ### 3. 三层抽象与混合架构协调（Full / SWA / Mamba / MLA）
@@ -220,17 +220,17 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 
 | Block Size 选项 | 末尾内部碎片 | 块表元数据体积 | GPU HBM 访存效率 | APC 前缀缓存命中率 |
 | :--- | :--- | :--- | :--- | :--- |
-| **太小（1 或 4）** | 几乎为 0 | 暴涨 4×~16×，块表查表本身成瓶颈 | **极差**：随机小步跳跃访存破坏合并访存（Coalesced Access），Attention 带宽大幅下滑 | 极高（任意短前缀易对齐） |
-| **工程甜点（16 / 32）** | 极低（平均 8~16 字，< 4%） | 轻量可控 | **高**：单块连续字节足够打满 GPU Warp 突发传输 | **高**：16 Token 粒度对多轮对话与系统指令非常友好 |
+| **太小（1 或 4）** | 几乎为 0 | 暴涨 4×~16×，块表查表本身成瓶颈 | **极差**：随机小步跳跃访存破坏合并访存（Coalesced Access，让相邻线程访问连续地址以合并为一次显存总线传输），Attention 带宽大幅下滑 | 极高（任意短前缀易对齐） |
+| **工程甜点（16 / 32）** | 极低（平均 8~16 字，< 4%） | 轻量可控 | **高**：单块连续字节足够打满 GPU Warp（线程束，32 个同步执行的并行硬件线程）突发传输 | **高**：16 Token 粒度对多轮对话与系统指令非常友好 |
 | **太大（128 / 256）** | 明显增大（短请求浪费高） | 极小 | 极高 | **明显下降**：必须完整凑齐 256 个一字不差的 Token 才能命中 1 块 |
 
-因此，vLLM 对标准 MHA/GQA 模型默认选定 **`block_size = 16`**（在 FlashMLA 等特定底层内核要求下会选用 64），在三个维度间取得最佳平衡。
+因此，vLLM 对标准 MHA/GQA 模型默认选定 **`block_size = 16`**（在 FlashMLA——专为 DeepSeek MLA 架构优化的分页注意力内核——等特定底层要求下会选用 64），在三个维度间取得最佳平衡。
 
 ### 2. 窥探手写 CUDA 内核：`reshape_and_cache_flash_kernel`
 
 每一步前向计算算出新 Token 的 K 和 V 向量后，必须立刻把它们按 `slot_mapping` 散写（Scatter）到非连续的物理块池中。这个每层都要跑一遍的高频热路径，由 `csrc/cache_kernels.cu` 中的手写 CUDA 内核完成，内部暗藏三个教科书级的 GPU 优化细节：
 
-1. **线程块映射（1 Block = 1 Token）**：启动 `num_tokens` 个 CUDA Thread Block，每个 Block 负责把 1 个 Token 的全部 `num_kv_heads × head_size` 个元素写入目标物理块，线程间完全无锁、全并行。
+1. **线程块映射（1 Block = 1 Token）**：启动 `num_tokens` 个 CUDA Thread Block（线程块，GPU 调度到单个 SM 上协同执行的一组线程），每个 Block 负责把 1 个 Token 的全部 `num_kv_heads × head_size` 个元素写入目标物理块，线程间完全无锁、全并行。
 2. **Padding 哨兵（`slot_idx < 0` 直接返回）**：后面第 03 篇会讲到，为了命中静态录制的 CUDA Graph，引擎常常会把 13 个真实 Token 补齐（Pad）成 16 个送进 GPU。对于多出来的 3 个假 Token，vLLM 只需把它们的 `slot_mapping` 填为 **`-1`**——内核入口第一行就是 `if (slot_idx < 0) return;`，直接空转跳过，绝不污染任何真实物理块的 KV 数据！
 3. **128-bit 向量化访存 + 在线 FP8 量化**：GPU 读取或写入 HBM 时，如果每个线程每次只写 2 字节（1 个 BF16），显存控制器效率极低。内核使用 `vectorize_with_alignment<VEC_SIZE>`（BF16 下 `VEC_SIZE = 8`，即单条指令读写 **16 字节 = 128-bit**），最大化合并内存事务（Coalesced Memory Access）；更妙的是，如果用户开启了 `--kv-cache-dtype fp8`，内核在搬运的**同一条寄存器流水线里顺手乘以缩放因子并转换为 FP8**，不增加任何额外的显存读写遍数！
 
@@ -238,8 +238,8 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 
 上面讲的是把新 KV **写进**物理块；而在真正算 Self-Attention 时，GPU 是怎么从离散的物理块里把整条历史 KV **高速读出来**的？
 1. **传入二维块表与序列长度**：Worker 把形状为 `[num_reqs, max_blocks_per_req]` 的二维整数张量 `block_table` 和一维 `seq_lens` 传给 FlashAttention / FlashInfer 分页内核；
-2. **块级遍历与片上归约**：对每个请求，内核按逻辑块索引 `i = 0, 1, ..., ceil(seq_len / block_size) - 1` 查 `phys_id = block_table[req_id, i]`，定位到物理块 `kv_cache[phys_id]` 的起始显存地址，一次性将整块 16 个 Token 的 K 和 V 加载进 SM 片上 SRAM 做局部注意力得分计算，并通过 Online Softmax 逐块合并结果；
-3. **为何“非连续”并不慢**：只有**跨块跳转**时指针才是不连续的，**每一个物理块内部的 16 个 Token 在 HBM 里依然 100% 物理连续**！只要 `block_size ≥ 16`，每个块内的数据宽度就足以让 GPU 线程束（Warp，32 个并行硬件线程）触发高效的合并访存，因此查表读路径几乎没有额外带宽损失。
+2. **块级遍历与片上归约**：对每个请求，内核按逻辑块索引 `i = 0, 1, ..., ceil(seq_len / block_size) - 1` 查 `phys_id = block_table[req_id, i]`，定位到物理块 `kv_cache[phys_id]` 的起始显存地址，一次性将整块 16 个 Token 的 K 和 V 加载进 SM 片上 SRAM 做局部注意力得分计算，并通过 Online Softmax（在线分块归一化算法，无需把整条长序列的注意力矩阵写回 HBM 就能逐块合并结果）完成最终计算；
+3. **为何“非连续”并不慢**：只有**跨块跳转**时指针才是不连续的，**每一个物理块内部的 16 个 Token 在 HBM 里依然 100% 物理连续**！只要 `block_size ≥ 16`，每个块内的数据宽度就足以让 GPU 线程束（Warp）触发高效的合并访存，因此查表读路径几乎没有额外带宽损失。
 
 ---
 
@@ -254,7 +254,7 @@ vLLM V1 的 `KVCacheBlock`（位于 `vllm/v1/core/kv_cache_utils.py`）用了两
 
 - **真实性能收益**：把 KV 显存利用率提升 2×~4× 后，同一张 GPU 能同时承载的并发请求数（Batch Size）直接翻倍。结合第 00 篇的 Roofline 物理定律，在 Decode 显存带宽受限阶段把 Batch Size 翻倍，**系统端到端吞吐量通常能直接提升 2× 到 4×**，且在数学上与连续 Attention 完全等价（注：由于 GPU 浮点归约顺序随 Batch 组合略有差异，不同批次间未必逐比特一致）。
 - **适用边界与代价**：
-  - PagedAttention 引入了“查块表再寻址”的间接访问，因此底层依赖专门适配分页 KV 的高性能内核（FlashAttention 2/3、FlashInfer、FlashMLA，或 PyTorch 较新引入的 FlexAttention 分页后端），而最基础的连续 `scaled_dot_product_attention` 无法直接读取离散块。
+  - PagedAttention 引入了“查块表再寻址”的间接访问，因此底层依赖专门适配分页 KV 的高性能内核（FlashAttention 2/3、FlashInfer、FlashMLA，或 PyTorch 较新引入的 FlexAttention 可编程灵活注意力分页后端），而最基础的连续 `scaled_dot_product_attention` 无法直接读取离散块。
   - 如果业务场景永远是单并发（`Batch Size = 1`）且无共享前缀，分页显存带来的并发红利无从体现；它的真正威力在**中高并发在线服务、长上下文对话与多候选并行采样**中才会彻底释放。
 
 显存墙拆掉了，GPU 终于能同时装下上百个并发请求。但紧接着第二个大坑立刻扑面而来：**这上百个长短不一、处于不同阶段的请求，每一步究竟该怎么调度上 GPU 计算，才能既把算力吃满，又不让在线用户卡顿？** 下一章我们拆解 vLLM V1 的心脏——**连续批处理、统一调度器与 Chunked Prefill**。

@@ -71,10 +71,10 @@
 | `--max-num-seqs` | **动态决定**（H100 `vllm serve`: `1024`；中小卡 `256`；裸 Config `128`） | 控制最大并发运行数与 `InputBuffers` 大小；显存紧、防抢占风暴时适当调低 |
 | `--enable-prefix-caching` / `--block-size` | `True` / `16`（MLA 等可为 64） | 多轮、RAG、Agent 保持开启 APC；`block_size` 保持默认即可兼顾碎片、访存与缓存命中 |
 | `--enable-chunked-prefill` / `--long-prefill-token-threshold` | `True` / `0`（不限） | 大预算（8192）下可设 `--long-prefill-token-threshold 2048` 防单个超长 Prompt 饿死其他请求 |
-| `--kv-cache-dtype` / `--calculate-kv-scales` | `auto` / `False` | H100/Ada/Blackwell 强烈推荐 `fp8` 使 KV 翻倍；若模型未自带校准缩放因子，默认 scale=1.0，可开 `--calculate-kv-scales` 动态计算保精度 |
+| `--kv-cache-dtype` / `--calculate-kv-scales` | `auto` / `False` | H100 / Ada（L40S 等架构）/ Blackwell 强烈推荐 `fp8` 使 KV 翻倍；若模型未自带校准缩放因子，默认 scale=1.0，可开 `--calculate-kv-scales` 动态计算保精度 |
 | `-tp` / `-pp` / `-dp` / `--decode-context-parallel-size` | `1` / `1` / `1` / `1` | 硬约束为 `num_attention_heads % tp == 0`（`num_kv_heads` 需整除 `tp` 或被 `tp` 整除并复制）；纯 TP 跑 MLA 时可配 DCP 避免 KV 复制 |
 | `--enable-expert-parallel` / `--enable-eplb` | `False` / `False` | 超大 MoE 配合 `-dp` 开启 EP（自动按 `tp×dp` 推导），高负载下可开 `--enable-eplb` 动态均衡热门专家 |
-| `--quantization` | `None` | H100/H200 首选 `fp8`（W8A8 算力翻倍）；A100 等无 FP8 核心的卡可选 `awq`/`gptq`（W4A16 压低 Decode 搬运带宽） |
+| `--quantization` | `None` | H100/H200 首选 `fp8`（W8A8，即 8 位权重配 8 位激活，算力翻倍）；A100 等无 FP8 核心的卡可选 `awq`/`gptq`（W4A16，即 4 位整型权重配 16 位激活，压低 Decode 搬运带宽） |
 | `--speculative-config` | `None` | JSON 配置：如 `{"method":"eagle3","model":"...","num_speculative_tokens":3}` 或 `{"method":"ngram","num_speculative_tokens":4,"prompt_lookup_max":4}` |
 | `--compilation-config` / `--async-scheduling` | 默认 `FULL_AND_PIECEWISE` | 保持默认即可；显存极紧可缩减捕获档位；开启 `--async-scheduling` 可大幅压缩步间 GPU 气泡（上线前按版本核对与 PP/结构化输出的兼容性） |
 | `--kv-transfer-config` / `--reasoning-parser` | `None` / `None` | PD 分离用 `--kv-transfer-config` 挂 NIXL/Mooncake/LMCache；DeepSeek-R1 等思考模型用 `--reasoning-parser` 联动结构化输出 |
@@ -120,7 +120,7 @@ vLLM V1 原生暴露了丰富的 `/metrics` Prometheus 监控端点（源码位�
 | `vllm:num_requests_running` | 当前正在 GPU 上运行的并发数 | 结合 `kv_cache_usage_perc` 判断瓶颈在显存容量还是 `max_num_seqs` 上限 |
 | `vllm:num_requests_waiting` | 排队等待接入的请求数 | 持续积压说明集群算力或显存已过载，需扩容或限流 |
 | `vllm:num_preemptions_total` | 累计触发重算式抢占的次数（Counter） | **正常生产应接近 0！** 只要 `rate(...)` 持续跳涨，说明 KV 池严重超载 |
-| `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total` | APC 前缀缓存命中 / 查询 Token 累计值 | 用 PromQL `rate(vllm:prefix_cache_hits_total[5m]) / rate(vllm:prefix_cache_queries_total[5m])` 算实时命中率；多轮/Agent 低于 40% 必有异常 |
+| `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total` | APC 前缀缓存命中 / 查询 Token 累计值 | 用 PromQL（Prometheus 查询语言）`rate(vllm:prefix_cache_hits_total[5m]) / rate(vllm:prefix_cache_queries_total[5m])` 算实时命中率；多轮/Agent 低于 40% 必有异常 |
 | `vllm:kv_block_idle_before_evict_seconds` | 缓存块从归零到被驱逐的存活时间（需开启 `--kv-cache-metrics`） | 极短（如 < 5 秒）说明 KV 池太小，热前缀还没来得及被下一轮复用就被顶掉了 |
 | `vllm:spec_decode_num_accepted_tokens_per_pos` | 投机解码各草稿位置的累计接受数 | 监控平均接受率；若第 1 位置接受率跌破 40%，说明当前业务不适合开投机解码 |
 
@@ -153,8 +153,8 @@ vLLM V1 原生暴露了丰富的 `/metrics` Prometheus 监控端点（源码位�
 #### 故障 4：TP 多卡 NCCL AllReduce 抖动、吞吐远不及预期
 - **现象**：70B 模型跑在 4 卡或 8 卡 TP 上，单步 TPOT 比理论值慢 3× 以上，偶发几百毫秒卡顿。
 - **排查与根治**：
-  1. 运行 `nvidia-smi topo -m` 检查卡间互联拓扑：确认是否是 `NV#`（NVLink 直连）；注意 `PIX`（同一 PCIe 交换机下通常支持 P2P）尚可，但如果显示 `PHB`（经过 CPU Host Bridge）或 `SYS`（跨 CPU Socket 走 QPI/UPI），TP 通信性能必然崩盘——务必将 TP 组绑定在同一 NUMA / NVLink 域内；
-  2. 检查容器启动参数是否缺少 `--ipc=host` 或 `/dev/shm` 过小（过小通常直接引发 NCCL 报错崩溃，可用 `NCCL_DEBUG=INFO` 定位）；
+  1. 运行 `nvidia-smi topo -m` 检查卡间互联拓扑：确认是否是 `NV#`（NVLink 直连）；注意 `PIX`（同一 PCIe 交换机下，通常支持 P2P）尚可，但如果显示 `PHB`（经过 CPU 主机桥 Host Bridge）或 `SYS`（跨 CPU 插槽 Socket 走慢速 QPI/UPI 处理器互联总线），TP 通信性能必然崩盘——务必将 TP 组绑定在同一 NUMA（非统一内存访问，即单个 CPU 直连的本地硬件域）/ NVLink 域内；
+  2. 检查容器启动参数是否缺少 `--ipc=host` 或 `/dev/shm`（Linux 共享内存文件系统，NCCL 与多进程 SHM 队列的默认挂载点，容器默认仅 64 MB 极易撑爆）过小（过小通常直接引发 NCCL 报错崩溃，可用 `NCCL_DEBUG=INFO` 定位）；
   3. 检查是否有其他进程争抢 PCIe/NVLink 带宽或 CPU 绑核冲突。
 
 #### 故障 5：P99 TTFT / ITL 偶发毛刺（均值很好看，长尾很难看）
@@ -179,7 +179,7 @@ vLLM V1 原生暴露了丰富的 `/metrics` Prometheus 监控端点（源码位�
 - 按精确算账，4×H100 上全量重算 8K 上下文 70B 模型需 ~1.15 PFLOP（峰值 ~290 ms，实测 400~600 ms），反而慢于 PCIe Gen5 单程换出 640 MB（~13~25 ms）。但砍掉 Swap 彻底消除了 `swapped` 队列、CPU 块池与异步拷贝状态机，极大简化了 V1 调度器；且在健康集群中抢占极少发生，即便偶发，被逆序释放的物理块大多仍留在 APC 缓存里，恢复时可直接命中前缀、只重算末尾一小段！
 
 ### Q3：开启 FP8 KV Cache 会让模型变笨吗？精度与吞吐怎么权衡？
-**结论**：在绝大多数对话、总结、RAG 与代码任务中，**FP8（尤其是 `fp8_e4m3` 配合校准后的缩放因子）几乎无感知精度损失**，却能直接换来 **KV 显存容量翻倍（并发翻倍）+ Decode 读 KV 显存带宽减半**，性价比极高。
+**结论**：在绝大多数对话、总结、RAG 与代码任务中，**FP8（尤其是 `fp8_e4m3`，即 4 位指数 + 3 位尾数的高精度 8 位浮点格式，配合校准后的缩放因子）几乎无感知精度损失**，却能直接换来 **KV 显存容量翻倍（并发翻倍）+ Decode 读 KV 显存带宽减半**，性价比极高。
 - 实操坑点：如果模型权重里**没有自带校准好的 KV scale**，vLLM 默认会使用 `scale = 1.0`（可能导致动态范围大的模型轻微掉点），建议加上 **`--calculate-kv-scales`** 动态计算缩放因子或先做离线校准；若极少数敏感层仍有波动，还可通过 `kv_cache_dtype_skip_layers` 跳过敏感层仅量化其余层。
 
 ### Q4：为什么 DeepSeek-V3 这样的 MoE 模型要用 EP + DP Attention，而不是纯 TP？

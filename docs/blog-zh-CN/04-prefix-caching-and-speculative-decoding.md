@@ -12,7 +12,7 @@
 ### 一、前置背景：为什么前缀缓存数学上 100% 等价？
 
 先看一眼真实线上业务的流量分布，你会发现大模型每天在干海量无意义的重复劳动：
-- **多轮对话与 Coding Agent**：第 1 轮发了 4,000 字的 System Prompt 和几十个工具（Tool）定义；第 2 轮把第 1 轮问答拼在后面发过去；到了第 15 轮，整段 12,000 字的输入里，前面 **95%** 和第 14 轮一字不差！
+- **多轮对话与 Coding Agent**：第 1 轮发了 4,000 字的 System Prompt（系统提示词，设定模型角色与规则的固定前置指令）和几十个工具（Tool）定义；第 2 轮把第 1 轮问答拼在后面发过去；到了第 15 轮，整段 12,000 字的输入里，前面 **95%** 和第 14 轮一字不差！
 - **企业知识库问答（RAG）**：100 个员工同时对着同一份 20,000 字的财报或技术手册提问，前 20,000 字完全相同，只有最后一行问题不同。
 
 在 Decoder-only Transformer 里，注意力机制带有严格的**因果掩码（Causal Mask）**：第 `i` 个 Token 只能关注第 `0` 到第 `i` 个 Token，绝对看不到后面的第 `i + 1` 个 Token。
@@ -37,8 +37,8 @@ vLLM V1 的自动前缀缓存（默认开启 `--enable-prefix-caching`）完全�
   块 3: hash(0xE5F6, [T48..63], ext) = 0x9988 ─► 未命中！(GPU 重算)
 ```
 
-- **因果完整性与哈希算法选择**：只要块 2 的哈希对上了，在启用 `--prefix-caching-hash-algo sha256`（或 `sha256_cbor`）等密码学哈希算法时，几乎可以零碰撞地保证从第 0 个字到第 47 个字的整条前缀一字不差（早期 Python 内置 `hash()` 存在进程间随机化与 64 位碰撞风险，因此 vLLM 提供了 `sha256` / `xxhash` 等可选算法，并用全局种子 `NONE_HASH` 初始化第 0 块父哈希）。
-- **为什么必须加入 `extra_keys`？** 现代推理不止有纯文本——如果两个请求发了完全相同的文本 `"请描述这张图"`，但附带了**两张不同的图片**，或者挂载了**不同的 LoRA 微调权重**、使用了不同的 `Prompt Embeddings`，没有 `extra_keys` 就会发生严重的缓存串台！vLLM 把多模态图片内容哈希、LoRA Adapter ID、缓存盐值（Cache Salt，用于多租户隔离）全部塞进 `extra_keys`，彻底杜绝跨上下文污染。
+- **因果完整性与哈希算法选择**：只要块 2 的哈希对上了，在启用 `--prefix-caching-hash-algo sha256`（或基于确定性 CBOR 二进制编码的 `sha256_cbor`）等密码学哈希算法时，几乎可以零碰撞地保证从第 0 个字到第 47 个字的整条前缀一字不差（早期 Python 内置 `hash()` 存在进程间随机化与 64 位碰撞风险，因此 vLLM 提供了密码学 `sha256` 与高速非加密 `xxhash` 等可选算法，并用全局种子 `NONE_HASH` 初始化第 0 块父哈希）。
+- **为什么必须加入 `extra_keys`？** 现代推理不止有纯文本——如果两个请求发了完全相同的文本 `"请描述这张图"`，但附带了**两张不同的图片**，或者挂载了**不同的 LoRA（Low-Rank Adaptation，低秩适配微调插件，可在共享底座模型上动态切换业务权重）**、使用了不同的 `Prompt Embeddings`（直接传入的输入嵌入向量），没有 `extra_keys` 就会发生严重的缓存串台！vLLM 把多模态图片内容哈希、LoRA Adapter ID、缓存盐值（Cache Salt，用于多租户隔离）全部塞进 `extra_keys`，彻底杜绝跨上下文污染。
 
 ### 三、零成本生命周期与 `BlockHashToBlockMap` 的 Python 工程细节
 
@@ -51,7 +51,7 @@ vLLM V1 的自动前缀缓存（默认开启 `--enable-prefix-caching`）完全�
 
 #### 隐藏在源码里的 Python GC 避坑细节：`gc_untrack({})` 与 `gc.freeze()`
 
-在大显存多卡机器或外接主机内存缓存池上，`BlockHashToBlockMap` 字典里可能同时躺着**几十万甚至上百万个缓存块条目**。如果用普通 Python 字典直接存 `dict[Hash, KVCacheBlock]`，一旦 Python 的分代循环垃圾回收器（Cyclic GC）触发全量扫描，遍历几十万个带引用的对象瞬间就会造成 **30~100 毫秒的“世界停止（STW）”毛刺**，直接击穿推理延迟 SLA！
+在大显存多卡机器或外接主机内存缓存池上，`BlockHashToBlockMap` 字典里可能同时躺着**几十万甚至上百万个缓存块条目**。如果用普通 Python 字典直接存 `dict[Hash, KVCacheBlock]`，一旦 Python 的分代循环垃圾回收器（Cyclic GC）触发全量扫描，遍历几十万个带引用的对象瞬间就会造成 **30~100 毫秒的“世界停止（STW，Stop-The-World）”毛刺**，直接击穿推理延迟 SLA！
 
 vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 - 主映射表 `_cache` **只存纯整数 `block_id`（`dict[BlockHashWithGroupId, int]`）**，不直接嵌套 `KVCacheBlock` 对象引用；
@@ -70,14 +70,14 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 | **底层数据结构** | **扁平链式哈希表** + 侵入式双向链表 LRU | **压缩前缀树（Radix Tree）**，树边存可变长 Token 切片 |
 | **匹配粒度** | 按固定 `block_size`（如 16 Token）对齐匹配 | 动态分裂树边，默认 `page_size = 1` 即可做到逐 Token 细粒度复用 |
 | **查询与维护开销** | **单块 O(1)、单请求 O(块数)**，无树分裂/合并维护成本 | **单请求 O(前缀长度)** 树遍历 + 节点分裂与引用计数维护 |
-| **调度协同与扩展性** | 极易广播扁平事件（`BlockStored`/`BlockRemoved`）给外部路由器和 LMCache；易与混合架构整合 | 原生深度配合 **LPM（最长前缀优先）** 调度重排，在树状分支采样和复杂多轮 Agent 中命中率极其亮眼 |
+| **调度协同与扩展性** | 极易广播扁平事件（`BlockStored`/`BlockRemoved`）给外部路由器和 LMCache；易与混合架构整合 | 原生深度配合 **LPM（Longest Prefix Match，最长前缀优先）** 调度重排，在树状分支采样和复杂多轮 Agent 中命中率极其亮眼 |
 
 ### 五、APC 生产落地三大避坑指南
 
 1. **千万别把动态变量放在 System Prompt 最开头！**
    很多业务喜欢在 System Prompt 第一行写 `Current time: 2026-05-01 14:23:05` 或 `Request ID: uuid-xxxx`。由于链式哈希像多米诺骨牌，**第 0 块只要变了一个字符，后面几万字的所有块哈希全部改变，缓存命中率瞬间跌成 0%！** 铁律：**静态不变的指令和文档放最前面，动态时间戳、用户 ID 和提问放最末尾**。
 2. **注意 16-Token 块对齐**：如果一段共享提示词有 31 个 Token 而 `block_size = 16`，只有前 16 个能成满块命中，后 15 个每次都要重算；对极短的公共前缀无需过度期待。
-3. **多副本部署需要 KV-Aware 路由**：如果后端跑了 8 个独立的 vLLM 实例（DP=8），前端负载均衡器还用纯随机轮询（Round-Robin），同一位用户的第 2 轮对话被随机打到另一台机器上，本地 APC 依然会 Miss！大规模集群务必配合**前缀感知路由器（KV-Aware Router / Session Affinity）**，把共享前缀的请求粘到同一台节点。
+3. **多副本部署需要 KV-Aware 路由**：如果后端跑了 8 个独立的 vLLM 实例（DP=8），前端负载均衡器还用纯随机轮询（Round-Robin），同一位用户的第 2 轮对话被随机打到另一台机器上，本地 APC 依然会 Miss！大规模集群务必配合**前缀感知路由器（KV-Aware Router / 会话亲和性 Session Affinity）**，把共享前缀的请求粘到同一台节点。
 
 ---
 
@@ -143,7 +143,7 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 如果草稿单步平均接受率为 `α`（例如 `α = 0.8`），猜测步数 `K = 4`，则单次验证平均期望产出 Token 数为：
 `E[tokens] = (1 - α^(K+1)) / (1 - α) = (1 - 0.8^5) / (1 - 0.8) ≈ 3.36 个 Token`！
 
-> **vLLM V1 实践补充**：在 vLLM V1 中，EAGLE / MTP 起草器默认以贪心方式提出草稿（不传 `draft_probs`，等价于把 `q` 视为 one-hot 分布，以目标概率 `p(x)` 直接接受），N-gram 同样无 `q` 分布；而在贪心解码（`temperature = 0`）下，拒绝采样退化为最简单的 `argmax` 精确比对。
+> **vLLM V1 实践补充**：在 vLLM V1 中，EAGLE / MTP 起草器默认以贪心方式提出草稿（不传 `draft_probs`，等价于把 `q` 视为 one-hot 分布——即 100% 概率押在单个预测词上，以目标概率 `p(x)` 直接接受），N-gram 同样无 `q` 分布；而在贪心解码（温度参数 `temperature = 0`，即关闭随机采样）下，拒绝采样退化为最简单的 `argmax`（直接取最高分候选词）精确比对。
 
 ### 八、vLLM V1 的四大起草器家族与工程实现
 
@@ -151,14 +151,14 @@ vLLM V1 在 `vllm/v1/core/block_pool.py` 里做了两手极为老道的优化：
 
 | 起草路线 | 工作原理 | 额外显存与耗时 | 典型平均接受步数与最佳场景 |
 | :--- | :--- | :--- | :--- |
-| **EAGLE / EAGLE-3** | EAGLE-1/2 复用目标模型末层隐状态接单层解码头（共享 Embedding 与 LM Head）；**EAGLE-3 进一步融合浅/中/深多层隐状态** | 轻量（70B 目标模型约 0.8B+），起草耗时 < 1.5 ms，支持独立 CUDA Graph | 接受率极高（均产 **2.5~4.0** 字/步），通用对话与代码全能首选 |
+| **EAGLE / EAGLE-3** | 复用目标模型隐状态的轻量起草架构：EAGLE-1/2 接单层解码头（共享 Embedding 与 LM Head）；**EAGLE-3 进一步融合浅/中/深多层隐状态** | 轻量（70B 目标模型约 0.8B+），起草耗时 < 1.5 ms，支持独立 CUDA Graph | 接受率极高（均产 **2.5~4.0** 字/步），通用对话与代码全能首选 |
 | **MTP（Multi-Token Prediction）** | 原生利用模型自带的多步预测头（如 DeepSeek-V3/R1 训练时内置的 MTP 模块），无需训练外部草稿模型 | 极小（原生权重自带） | 均产 **2.0~3.0** 字/步，DeepSeek 系列开箱即用 |
-| **N-gram / Suffix 匹配** | **零额外模型参数！** 直接从当前 Prompt 和已生成历史里检索重复出现的 N-gram 片段作为草稿 | **0 字节额外权重**，耗时微秒级 | 代码补全、文档改写、RAG 摘录等高重复场景轻松 **2×~3×** 提速 |
-| **独立小模型（Standalone AR）** | 用同词表小模型（如 Qwen-0.5B 搭 Qwen-72B）独立起草 | 需额外显存与独立 KV Cache | 通用但维护成本偏高，正逐步被 EAGLE / MTP 替代 |
+| **N-gram / Suffix 匹配** | **零额外模型参数！** 直接从当前 Prompt 和已生成历史里检索重复出现的连续 N 个词元（N-gram）片段作为草稿 | **0 字节额外权重**，耗时微秒级 | 代码补全、文档改写、RAG 摘录等高重复场景轻松 **2×~3×** 提速 |
+| **独立小模型（Standalone AR）** | 用同词表独立自回归（AR）小模型（如 Qwen-0.5B 搭 Qwen-72B）起草 | 需额外显存与独立 KV Cache | 通用但维护成本偏高，正逐步被 EAGLE / MTP 替代 |
 
 #### 两个硬核源码级工程细节与运维提示
 1. **全 GPU Triton N-gram 扫描**：在当前重构后的 GPU Runner（`vllm/v1/worker/gpu/spec_decode/ngram/speculator.py`）中，vLLM 摒弃了早期 CPU 侧匹配，直接用 **Triton GPU 内核**在显存里并行扫描整条历史序列，巧妙地把 `(匹配长度 n, 匹配位置 pos)` 编码成一个 64 位整数 `cand = n × (L + 1) + pos + 1`，用一次 GPU 归约 `tl.max` 就在几微秒内找出“最长且最靠右”的最佳草稿匹配！
-2. **超大词表验证防 OOM 保护**：现代模型词表越来越大（如 Qwen/Llama-3 超过 128K~152K）。在 64 并发验证 `K = 5`（6 位置）时，FP32 Logits 约占 `64 × 6 × 152K × 4 B ≈ 233 MB`；而一旦并发飙到 **512+** 且叠加多份采样中间缓冲，FP32 Logits 瞬间就会膨胀至数 GB 触发 OOM！因此 `rejection_sampler.py` 内置了 **`MAX_CHUNK_BYTES = 1 GB`** 的自动分块验证机制（`_iter_request_chunks`），按请求边界切分批验证，既保住显存红线，又不拆散单条请求的采样一致性。
+2. **超大词表验证防 OOM 保护**：现代模型词表越来越大（如 Qwen/Llama-3 超过 128K~152K）。在 64 并发验证 `K = 5`（6 位置）时，FP32（32 位单精度浮点，每数值 4 字节）Logits 约占 `64 × 6 × 152K × 4 B ≈ 233 MB`；而一旦并发飙到 **512+** 且叠加多份采样中间缓冲，FP32 Logits 瞬间就会膨胀至数 GB 触发 OOM！因此 `rejection_sampler.py` 内置了 **`MAX_CHUNK_BYTES = 1 GB`** 的自动分块验证机制（`_iter_request_chunks`），按请求边界切分批验证，既保住显存红线，又不拆散单条请求的采样一致性。
 3. **快速上线与选 `K` 建议**：通过 `--speculative-config '{"method":"eagle3","model":"...","num_speculative_tokens":3}'` 即可启用；线上用 Prometheus 指标 `vllm:spec_decode_num_accepted_tokens_per_pos` 监控各位置接受率，`K` 通常选 **3~5**（过大反而增加起草耗时与拒绝浪费）。
 
 ### 九、核心权衡：低并发神器 vs 高并发累赘

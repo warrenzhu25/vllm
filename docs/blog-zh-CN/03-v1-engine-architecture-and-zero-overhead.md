@@ -28,7 +28,7 @@
 2. **每步全量重建张量（Per-Step Rebuild）**：即便 Batch 里 64 个请求有 62 个都是老面孔，老架构依然每一步重新用 Python 循环拼接整批元数据和页表，再反复触发 `torch.tensor(..., device="cuda")` 和高频显存拷贝。
 3. **CUDA Kernel 启动开销（Launch Overhead）**：一个 80 层的 Transformer 前向传播，包含 RMSNorm、QKV 投影、RoPE、KV 写入、Attention、O 投影、残差相加、SwiGLU/MoE 等 **800 到 1500 个独立小算子**。CPU 每发射一个 CUDA Kernel 约耗时 **5~15 微秒**；1000 个算子光靠 Python 逐个发射就要花 **5~15 毫秒**——比 GPU 真正干活的时间还要长！
 
-反映在 GPU 性能剖析（Nsight Systems Trace）时间线上，就是一片触目惊心的**GPU 气泡（Idle Bubbles）**：
+反映在 GPU 性能剖析（Nsight Systems，NVIDIA 官方的 CPU/GPU 时间线剖析工具）时间线上，就是一片触目惊心的**GPU 气泡（Idle Bubbles）**：
 
 ```text
   [vLLM V0 同步模式下的典型时间线] ── GPU 大量时间在干等 CPU！
@@ -41,7 +41,7 @@
 
 ## 二、vLLM V1 的三层多进程彻底隔离架构
 
-为了把所有脏活累活彻底赶出 GPU 关键路径，vLLM V1 采用了类似现代浏览器（UI 进程 / 渲染进程 / GPU 进程）或数据库内核的**三层多进程隔离架构**，进程之间抛弃了缓慢的 Python `multiprocessing.Queue` + `pickle`，改用超低延迟的 **ZeroMQ（ZMQ IPC / TCP）+ `msgspec` 二进制编解码**。
+为了把所有脏活累活彻底赶出 GPU 关键路径，vLLM V1 采用了类似现代浏览器（UI 进程 / 渲染进程 / GPU 进程）或数据库内核的**三层多进程隔离架构**，进程之间抛弃了缓慢的 Python `multiprocessing.Queue` + `pickle`，改用超低延迟的 **ZeroMQ（ZMQ IPC 进程间通信 / TCP）+ `msgspec` 二进制编解码**。
 
 ```text
                         [ 客户端 HTTP / OpenAI API 请求 ]
@@ -92,9 +92,9 @@
 ### 3. 执行器与多卡协同：`UniProcExecutor` vs `MultiprocExecutor`
 
 - **单卡模式（`TP = 1`）**：默认走 **`UniProcExecutor`**，GPU Worker 直接运行在 `EngineCore` 进程内部，省去一次多余的本地进程跳转，仅保留前端 `AsyncLLM` 与 `EngineCore` 之间的 ZMQ 隔离。
-- **多卡模式（`TP > 1`）**：`EngineCore` 通过 **`MultiprocExecutor`** 的 `collective_rpc`（底层走共享内存队列 SHM 或 ZMQ）向 N 个独立的 `GPUWorker` 进程广播调度指令；一旦任意子进程崩溃，监控线程会立刻向上层传播 **`EngineDeadError`** 防止服务假死。
-- **`unique_reply_rank` 巧思**：在多卡协同算完前向和采样后，最终产出的新 Token ID 在同层所有 TP 卡上是完全一致的。vLLM 设置 `unique_reply_rank = self.output_rank`（即**最后一个流水线并行 PP 阶段的 TP Rank 0**；仅当 `PP = 1` 时等于全局 Rank 0），只让这一张卡把 `ModelRunnerOutput` 回传给 `EngineCore`，其余卡只管干活免回传，在 TP=8 下直接砍掉 87.5% 的冗余 IPC 载荷！
-- **多副本 DP + MoE 协同**：在数据并行（DP）模式下，每个 DP Rank 运行独立的 `EngineCore` 进程，由 DP Coordinator 协调步调（MoE 场景下空闲 Rank 会执行轻量 Dummy Batch 以配合全集群 All-to-All 同步）。
+- **多卡模式（`TP > 1`）**：`EngineCore` 通过 **`MultiprocExecutor`** 的 `collective_rpc`（底层走共享内存队列 SHM，即 Shared Memory，或 ZMQ）向 N 个独立的 `GPUWorker` 进程广播调度指令；一旦任意子进程崩溃，监控线程会立刻向上层传播 **`EngineDeadError`** 防止服务假死。
+- **`unique_reply_rank` 巧思**：在多卡协同算完前向和采样后，最终产出的新 Token ID 在同层所有 TP 卡上是完全一致的。vLLM 设置 `unique_reply_rank = self.output_rank`（即**最后一个流水线并行 PP 阶段的 TP Rank 0**，其中 Rank 为分布式进程编号；仅当 `PP = 1` 时等于全局 Rank 0），只让这一张卡把 `ModelRunnerOutput` 回传给 `EngineCore`，其余卡只管干活免回传，在 TP=8 下直接砍掉 87.5% 的冗余 IPC 载荷！
+- **多副本 DP + MoE 协同**：在数据并行（DP）模式下，每个 DP Rank 运行独立的 `EngineCore` 进程，由 DP Coordinator 协调步调（MoE 场景下空闲 Rank 会执行轻量 Dummy Batch 以配合全集群 All-to-All 全对全专家路由同步，详见第 05 篇）。
 
 ---
 
@@ -118,10 +118,10 @@ GPU Worker 里的 `GPUModelRunner`（在当前模块化重构后的 `vllm/v1/wor
 2. **`InputBuffers`（持久化静态 GPU 缓冲区）**：服务启动时按 `max_num_tokens` 和 `max_num_reqs` 在 GPU 上**一次性预分配好固定显存基地址**的静态张量：
    - `input_ids`（`[max_num_tokens]`）
    - `positions`（`[max_num_tokens]`）
-   - `query_start_loc`（`[max_num_reqs + 1]`，类似 CSR 稀疏矩阵的行偏移数组，用来在单个扁平一维张量里精确界定每个变长请求的起止范围）
+   - `query_start_loc`（`[max_num_reqs + 1]`，类似 CSR 压缩稀疏行格式的行偏移数组，用来在单个扁平一维张量里精确界定每个变长请求的起止范围）
    - `seq_lens`（`[max_num_reqs]`）
 
-每次前向计算只需把小体积的增量输入从锁页内存（Pinned CPU Buffer）拷入固定位置，生成的 `InputBatch` 只是对这些持久化缓冲区的**零分配、显存基地址固定的切片视图（Slice View）**！这不仅彻底消灭了每步的 `cudaMalloc` 与 Python 对象重建，更顺手满足了后面 CUDA Graph 最苛刻的前提——**输入张量的显存指针地址永远恒定不变**！
+每次前向计算只需把小体积的增量输入从锁页内存（Pinned CPU Buffer，禁止操作系统换出到磁盘、支持 GPU 直接异步高速拷贝的主机内存）拷入固定位置，生成的 `InputBatch` 只是对这些持久化缓冲区的**零分配、显存基地址固定的切片视图（Slice View）**！这不仅彻底消灭了每步的 `cudaMalloc` 与 Python 对象重建，更顺手满足了后面 CUDA Graph 最苛刻的前提——**输入张量的显存指针地址永远恒定不变**！
 
 ---
 
@@ -189,7 +189,7 @@ NVIDIA 提供的 **CUDA Graph** 技术，可以理解为 GPU 世界的“宏录�
 
 ### 2. vLLM V1 的神来之笔：在 Attention 边界“切开”计算图
 
-vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（Inductor 算子融合）玩了一手极其精妙的 **Piecewise CUDA Graph（分段 CUDA Graph）**。
+vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（借助内置的 Inductor 编译器后端自动将多个小算子融合为高效内核）玩了一手极其精妙的 **Piecewise CUDA Graph（分段 CUDA Graph）**。
 
 它的洞察直击 Transformer 结构本质：
 - 整个 80 层大模型里，**只有 Self-Attention 这一个算子**关心“这批 Token 分别属于哪几个请求、各自有多长历史、页表长什么样”；
@@ -225,15 +225,15 @@ vLLM V1 联合 PyTorch 2 的 **`torch.compile`**（Inductor 算子融合）玩�
 
 ### 3. 多后端高性能 Attention 路由矩阵
 
-在被切出来的 Attention 动态边界上，vLLM V1（`vllm/v1/attention/backends/`）会根据 GPU 架构（Ampere / Hopper / Blackwell）和模型形态自动路由到最优底层内核：
+在被切出来的 Attention 动态边界上，vLLM V1（`vllm/v1/attention/backends/`）会根据 GPU 架构（Ampere 如 A100 / Hopper 如 H100 / Blackwell 如 B200）和模型形态自动路由到最优底层内核：
 
 | Attention 后端 | 适用硬件与模型 | 核心工程特点 |
 | :--- | :--- | :--- |
-| **FlashAttention (FA2 / FA3)** | NVIDIA Ampere (A100) / Hopper (H100) 主力通用后端 | 完美支持变长 Chunked Prefill 混批与 Paged KV Cache，FA3 深度利用 Hopper TMA 与 WGMMA 异步指令 |
+| **FlashAttention (FA2 / FA3)** | NVIDIA Ampere (A100) / Hopper (H100) 主力通用后端 | 完美支持变长 Chunked Prefill 混批与 Paged KV Cache，FA3 深度利用 Hopper 架构的 TMA（张量内存异步搬运引擎）与 WGMMA（线程束组异步矩阵乘加指令） |
 | **FlashInfer** | 高并发 Decode、FP8 KV Cache、多种自定义注意力变体 | 极致的模板化内核与负载平衡调度，对高并发 Decode 与投机解码验证优化极深 |
 | **FlashMLA / MLA 家族** | DeepSeek-V2 / V3 / R1 等 MLA 模型 | 专为低维潜向量分页存储与权重吸收（Weight Absorption）定制，大幅压缩显存与带宽 |
-| **Mamba / 线性注意力后端** | Jamba / Qwen3-Next / MiniMax 等混合架构 | 管理固定大小的循环状态（SSM State）更新，兼容前缀缓存跨块状态迁移 |
-| **Triton Unified Attention** | 跨平台（AMD ROCm / 特殊 Head 维度 / 快速原型） | 纯 Python Triton 编写，免去繁琐 C++ 编译，泛化能力极强 |
+| **Mamba / 线性注意力后端** | Jamba / Qwen3-Next / MiniMax 等混合架构 | 管理固定大小的循环状态（SSM State，状态空间模型隐状态）更新，兼容前缀缓存跨块状态迁移 |
+| **Triton Unified Attention** | 跨平台（AMD ROCm 计算平台 / 特殊 Head 维度 / 快速原型） | 使用 Triton（OpenAI 开源的类 Python GPU 核函数语言）编写，免去繁琐 C++ 编译，泛化能力极强 |
 
 ---
 

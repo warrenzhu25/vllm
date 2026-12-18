@@ -181,10 +181,10 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
    正在运行的请求已经占用了大量 KV Cache 物理块，且用户正在盯着屏幕等下一个字。优先让 `running` 队列拿到 Token 预算并尽快跑完吐出 EOS，既能保住极低的 ITL，又能最快释放物理块池。如果极端情况下仅 `running` 里的在线 Decode 数就超过了 `token_budget`（例如 `max_num_seqs` 设得很大而预算较小），排在后面的 `running` 请求会被平滑顺延到下一步再跑。
 2. **`long_prefill_token_threshold` 防饥饿旋钮**：
    如果 `max_num_batched_tokens` 设得很大（如 8192）以追求高吞吐，但偶尔来了个 32K 的超长 Prompt，它单步就可能吃掉整整 8192 预算。此时可配置 `--long-prefill-token-threshold`（如 2048），限制单个超长 Prefill 请求每步最多只切 2048 Token，把剩余预算公平分给其他中等长度的排队请求。
-3. **本步发生抢占或 FCFS 队头显存不足**：
-   如果连 `running` 队列都显存吃紧到不得不抢占，阶段三直接跳过；同样，在默认 FCFS 策略下，如果 `waiting` 队头的超长请求当前分不到块，`break` 会暂停接纳后续请求（保证先到先服务的公平性，但也可能引起短暂的等待队列队头阻塞）。此外，多模态请求还受 `encoder_budget` 约束，且需要异步准备语法或远端 KV 的请求会暂留于 `WAITING_FOR_FSM` / `WAITING_FOR_REMOTE_KVS` 状态，不阻塞其他普通请求。
+3. **本步发生抢占或 FCFS（First-Come First-Served，先到先服务）队头显存不足**：
+   如果连 `running` 队列都显存吃紧到不得不抢占，阶段三直接跳过；同样，在默认 FCFS 策略下，如果 `waiting` 队头的超长请求当前分不到块，`break` 会暂停接纳后续请求（保证先到先服务的公平性，但也可能引起短暂的等待队列队头阻塞）。此外，多模态请求还受 `encoder_budget` 约束，且需要异步准备语法编译（`WAITING_FOR_FSM`，其中 FSM 即有限状态机，用于约束输出严格符合 JSON 等结构化格式）或远端 KV（`WAITING_FOR_REMOTE_KVS`）的请求会暂留等待，不阻塞其他普通请求。
 4. **APC 命中的“按块对齐 + `prompt_length - 1`”边界规则**：
-   前缀缓存命中是**严格按 `block_size` 向下对齐**的，且最大跳过长度不会超过 `prompt_length - 1`（因为至少要重算末尾部分以产出预测第 1 个生成字的 Logits）。举两个具体例子（`block_size = 16`）：
+   前缀缓存命中是**严格按 `block_size` 向下对齐**的，且最大跳过长度不会超过 `prompt_length - 1`（因为至少要重算末尾部分以产出预测第 1 个生成字的 Logits，即 Softmax 之前模型输出层的原始候选词打分向量）。举两个具体例子（`block_size = 16`）：
    - 1,000 Token 的 Prompt（末尾半块 8 字本来就不会入缓存）：最多命中 62 个满块（992 Token），重算末尾 **8 个 Token**；
    - 1,024 Token 的 Prompt（刚好 64 个满块）：命中上限被卡在 `1024 - 1 = 1023`，再按 16 向下对齐为 63 个满块（1,008 Token），重算最后 **1 个整块（16 个 Token）**！
 
@@ -200,10 +200,10 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
 
 在老版 vLLM V0 里，被抢占的请求有两种处理方式：**Swap（把 KV Cache 换出到主机 CPU 内存，等显存空出来再换回）** 和 **Recomputation（直接丢弃 KV Cache，等显存空出来把已生成内容拼回 Prompt 重新 Prefill）**。
 
-但在 vLLM V1 中，团队果断**彻底移除了抢占路径上的 Swap-to-CPU 机制**（注：这里仅指抢占模式；如果需要把冷 KV 卸载到主机内存做二级缓存，V1 通过独立的 `OffloadingConnector` / LMCache 插件承接），全部统一为**重算式抢占（Recomputation Preemption）**。
+但在 vLLM V1 中，团队果断**彻底移除了抢占路径上的 Swap-to-CPU 机制**（注：这里仅指抢占模式；如果需要把冷 KV 卸载到主机内存做二级缓存，V1 通过独立的 `OffloadingConnector` / LMCache 开源 KV 缓存卸载插件承接），全部统一为**重算式抢占（Recomputation Preemption）**。
 
 让我们实事求是地算一笔账——在 **4×H100 (TP=4)** 上抢占一条 8K 上下文的 Llama-3-70B 请求：
-- **纯计算耗时对比**：单看纯重算，8K Token 在 70B 模型上的 Prefill 计算量高达 `2 × 70B × 8,192 ≈ 1.15 PFLOP`，在 4×H100（~3.96 PFLOPS 峰值）上即使按 100% 峰值也要 **~290 ms**，实测约 **400~600 ms**；而把每卡 640 MB 的 KV 通过 PCIe Gen5（~25~50 GB/s）换出再换回，单程只需约 13~26 ms。也就是说，**如果完全没有任何前缀缓存、每次都要全量重算 8K，Swap 其实比纯重算更快！**
+- **纯计算耗时对比**：单看纯重算，8K Token 在 70B 模型上的 Prefill 计算量高达 `2 × 70B × 8,192 ≈ 1.15 PFLOP`（1 PFLOP = 千万亿次浮点运算），在 4×H100（~3.96 PFLOPS 峰值）上即使按 100% 峰值也要 **~290 ms**，实测约 **400~600 ms**；而把每卡 640 MB 的 KV 通过 PCIe Gen5（第五代外设互联总线，连接 GPU 与主机 CPU 内存的高速通道，有效带宽 ~25~50 GB/s）换出再换回，单程只需约 13~26 ms。也就是说，**如果完全没有任何前缀缓存、每次都要全量重算 8K，Swap 其实比纯重算更快！**
 - **那为什么 vLLM V1 依然坚决砍掉 Swap？真正压倒性的工程理由有三条**：
   1. **大幅消除架构复杂度**：砍掉 Swap 就彻底消灭了 `swapped` 第三条队列、庞杂的 CPU 物理块池管理器以及 GPU↔CPU 异步拷贝流的同步状态机，才换来了 V1 极简高速的统一调度器；
   2. **抢占在健康集群中本应极少发生**：只要容量规划合理（第 06 篇详解），`vllm:num_preemptions_total` 长期应接近 0，为了极低频的极端事件把整个引擎的热路径拖重得不偿失；
@@ -243,7 +243,7 @@ vLLM V1 的 `Scheduler`（`vllm/v1/core/sched/scheduler.py`）用一句极其优
   - 根据 Orca 与 vLLM 的基准实测，连续批处理相比静态批处理在请求长度分布不均的流量下可带来数倍吞吐提升；
   - 根据 Sarathi-Serve 与 vLLM V1 的混批基准测试，开启 Chunked Prefill 后，在混合长短 Prompt 的生产负载下能显著削平 **P99 字间延迟（ITL）尖刺**（具体降幅取决于长 Prompt 占比与预算设置），彻底告别“看字看到一半屏幕卡死一两秒”的糟糕体验。
 - **适用边界（何时需要跨出单卡？）**：
-  - 当业务同时充斥着超长上下文（例如 64K~128K Token 的代码库分析或长文档 RAG）且对 **TTFT（< 1s）** 和 **P99 ITL（< 50ms）** 都有极端严苛的双重 SLA 时，单靠同卡混排的 Chunked Prefill 依然会摸到硬件物理极限——无论怎么切分，超长 Prefill 都会持续拉高同卡 Decode 的单步延迟。
+  - 当业务同时充斥着超长上下文（例如 64K~128K Token 的代码库分析或长文档 RAG，即 Retrieval-Augmented Generation 检索增强生成）且对 **TTFT（< 1s）** 和 **P99 ITL（< 50ms）** 都有极端严苛的双重 SLA 时，单靠同卡混排的 Chunked Prefill 依然会摸到硬件物理极限——无论怎么切分，超长 Prefill 都会持续拉高同卡 Decode 的单步延迟。
   - 到了这个规模，就需要祭出集群级解耦架构——**PD 分离（Prefill-Decode Disaggregation）**，把 Prefill 和 Decode 彻底拆到两套独立硬件池上跑（第 05 篇详述）。
 
 到这里，我们已经把 GPU 里的显存（第 01 篇）和调度算法（第 02 篇）全部榨干了。但当你把这套系统部署到最新一代 H100/B200 显卡上跑小模型或高并发时，却会撞上一个意想不到的瓶颈：**GPU 算得太快，Python CPU 指挥不过来了！** 下一章我们拆解 vLLM V1 架构重写的灵魂——**多进程 ZMQ 隔离、持久化 Batch、零开销异步循环与分段 CUDA Graph**。
